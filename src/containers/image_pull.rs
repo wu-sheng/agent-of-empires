@@ -86,7 +86,7 @@ pub enum PullState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PullKey {
+pub struct PullKey {
     pub runtime: &'static str,
     pub image: String,
 }
@@ -104,7 +104,7 @@ struct Flight {
 
 /// What a running pull is handed: the token that kills it, where its progress goes, and where
 /// it says what it installed.
-pub(crate) struct PullContext<'a> {
+pub struct PullContext<'a> {
     pub kill: &'a CancellationToken,
     pub(crate) progress: &'a Mutex<Progress>,
     pub(crate) installed: &'a Mutex<Option<String>>,
@@ -116,7 +116,7 @@ impl PullContext<'_> {
     }
 
     /// The digest a successful pull installed, for its `Done`.
-    pub(crate) fn installed(&self, digest: Option<String>) {
+    pub fn installed(&self, digest: Option<String>) {
         *lock(self.installed) = digest;
     }
 }
@@ -166,7 +166,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A caller's place in a running pull.
-pub(crate) struct Waiter {
+pub struct Waiter {
     flight: Arc<Flight>,
     image: String,
     /// Still counted in the flight's waiters.
@@ -174,7 +174,7 @@ pub(crate) struct Waiter {
 }
 
 /// Joins `key`'s running pull, or starts `pull` on its own thread when none is running.
-pub(crate) fn join_with<F>(key: PullKey, pull: F) -> Waiter
+pub fn join_with<F>(key: PullKey, pull: F) -> Waiter
 where
     F: FnOnce(&PullContext) -> Result<()> + Send + 'static,
 {
@@ -286,7 +286,7 @@ impl Waiter {
     /// Waits for the pull. A cancelled caller leaves it running for the other waiters. The last
     /// one kills it and waits for the outcome, so no runtime process outlives the caller and a
     /// pull that finishes inside the kill's grace still counts.
-    pub(crate) fn wait(mut self, cancel: &CancellationToken) -> Result<()> {
+    pub fn wait(mut self, cancel: &CancellationToken) -> Result<()> {
         let mut state = lock(&self.flight.state);
         loop {
             if let Some(outcome) = &state.outcome {
@@ -316,7 +316,7 @@ impl Waiter {
         }
     }
 
-    pub(crate) fn flight_id(&self) -> u64 {
+    pub fn flight_id(&self) -> u64 {
         self.flight.id
     }
 }
@@ -360,7 +360,7 @@ fn reissue(error: &DockerError) -> DockerError {
 }
 
 /// The running pull's state, or the last one's outcome.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn state(key: &PullKey) -> PullState {
     state_and_flight(key).0
 }
@@ -379,9 +379,9 @@ pub(crate) fn state_and_flight(key: &PullKey) -> (PullState, Option<u64>) {
     }
 }
 
-/// [`cancel`] found another pull running than the one it was asked to cancel.
+/// `cancel` found another pull running than the one it was asked to cancel.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Replaced;
+pub struct Replaced;
 
 /// The id of `key`'s running pull, to match against [`Waiter::flight_id`]. A killed pull has
 /// none: [`join_with`] won't join it, so a match would stand for a pull nobody can join.
@@ -438,12 +438,12 @@ pub(crate) fn cancel(
 
 /// Holds a fake pull until its kill. After 10 s it fails the pull as timed out, so a kill that
 /// never comes fails the test's outcome instead of leaving the flight stuck for the whole process.
-#[cfg(test)]
-pub(crate) fn until_killed(kill: &CancellationToken) -> Result<()> {
+#[cfg(any(test, debug_assertions))]
+pub fn until_killed(kill: &CancellationToken) -> Result<()> {
     until_killed_within(kill, Duration::from_secs(10))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn until_killed_within(kill: &CancellationToken, limit: Duration) -> Result<()> {
     let give_up = Instant::now() + limit;
     while !kill.is_cancelled() {
@@ -461,8 +461,8 @@ fn until_killed_within(kill: &CancellationToken, limit: Duration) -> Result<()> 
 }
 
 /// How many callers are waiting on `key`'s running pull; 0 when none is running.
-#[cfg(test)]
-pub(crate) fn waiters_for_test(key: &PullKey) -> usize {
+#[cfg(any(test, debug_assertions))]
+pub fn waiters_for_test(key: &PullKey) -> usize {
     match lock(&FLIGHTS).get(key) {
         Some(Entry::Running(flight)) => lock(&flight.state).waiters,
         _ => 0,
@@ -502,33 +502,6 @@ mod tests {
             detail: "stderr".into(),
             reason,
         }
-    }
-
-    #[test]
-    fn until_killed_gives_up_at_its_limit() {
-        let killed = CancellationToken::new();
-        killed.cancel();
-        assert!(within("a killed wait", move || until_killed_within(
-            &killed, DEADLINE
-        ))
-        .is_ok());
-        let limit = Duration::from_millis(50);
-        let started = std::time::Instant::now();
-        let never = CancellationToken::new();
-        let outcome = within("an unkilled wait", move || {
-            until_killed_within(&never, limit)
-        });
-        assert!(
-            matches!(
-                outcome,
-                Err(DockerError::ImagePullFailed {
-                    reason: PullFailureReason::Timeout,
-                    ..
-                })
-            ),
-            "{outcome:?}"
-        );
-        assert!(started.elapsed() >= limit);
     }
 
     #[test]
@@ -580,27 +553,6 @@ mod tests {
         assert!(within("a retry", move || retry.wait(&CancellationToken::new())).is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 3, "per runtime, and a retry");
         assert_eq!(state(&shared), PullState::Done { digest: None });
-    }
-
-    #[test]
-    fn a_waiter_keeps_a_socket_error_variant_for_session_creation() {
-        for (name, error) in [
-            (
-                "daemon",
-                (|| DockerError::DaemonNotRunning) as fn() -> DockerError,
-            ),
-            ("permission", || DockerError::PermissionDenied),
-        ] {
-            let waiter = join_with(key("Docker", name), move |_: &PullContext| Err(error()));
-            let got = within("a socket-error pull", move || {
-                waiter.wait(&CancellationToken::new())
-            });
-            match (name, got) {
-                ("daemon", Err(DockerError::DaemonNotRunning))
-                | ("permission", Err(DockerError::PermissionDenied)) => {}
-                (name, got) => panic!("{name}: {got:?}"),
-            }
-        }
     }
 
     #[test]
@@ -662,61 +614,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_explicit_cancel_ends_the_pull_for_every_waiter_as_cancelled() {
-        let cancelled = key("Docker", "explicit-cancel");
-        let (started_tx, started) = mpsc::channel();
-        let first = join_with(cancelled.clone(), move |pull: &PullContext| {
-            started_tx.send(()).unwrap();
-            until_killed(pull.kill)?;
-            Err(DockerError::Cancelled("pull".into()))
-        });
-        let second = join_with(cancelled.clone(), |_: &PullContext| Ok(()));
-        let own_cancel = join_with(cancelled.clone(), |_: &PullContext| Ok(()));
-        started.recv_timeout(DEADLINE).expect("the pull starts");
-        let waiting: Vec<_> = [first, second]
-            .into_iter()
-            .map(|waiter| {
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || tx.send(waiter.wait(&CancellationToken::new())));
-                rx
-            })
-            .collect();
-
-        let after = within("a cancel", {
-            let cancelled = cancelled.clone();
-            move || cancel(&cancelled, None, DEADLINE).unwrap().0
-        });
-        assert_eq!(after, PullState::Cancelled);
-        for result in waiting {
-            assert!(
-                matches!(
-                    result.recv_timeout(DEADLINE).expect("the waiter returns"),
-                    Err(DockerError::PullCancelled(image)) if image == "explicit-cancel"
-                ),
-                "a waiter that didn't cancel learns the pull was cancelled"
-            );
-        }
-        let cancelled_too = CancellationToken::new();
-        cancelled_too.cancel();
-        assert!(
-            matches!(
-                own_cancel.wait(&cancelled_too),
-                Err(DockerError::Cancelled(_))
-            ),
-            "a waiter that cancelled as well gets its own cancel"
-        );
-        assert_eq!(
-            cancel(&cancelled, None, DEADLINE).unwrap().0,
-            PullState::Cancelled,
-            "a repeat answers the same"
-        );
-        assert_eq!(
-            cancel(&key("Docker", "never-pulled"), None, DEADLINE).unwrap(),
-            (PullState::Idle, None)
-        );
-    }
-
     /// A cancel naming a flight kills only that one: a pull that replaced it keeps running.
     /// An outcome keeps its flight's id, in the state and in a cancel's answer, so it isn't
     /// taken for another pull's. Ids are seeded from the clock, so a restarted Daemon doesn't
@@ -764,85 +661,6 @@ mod tests {
             "the replacement's outcome took the first one's id"
         );
         drop(second);
-    }
-
-    #[test]
-    fn a_killed_pull_is_not_joinable_and_cancel_answers_for_it_not_a_retry() {
-        let retried = key("Docker", "cancel-then-retry");
-        let (killed_tx, killed) = mpsc::channel();
-        let (release_tx, release) = mpsc::channel::<()>();
-        let first = join_with(retried.clone(), move |pull: &PullContext| {
-            until_killed(pull.kill)?;
-            killed_tx.send(()).unwrap();
-            let _ = release.recv();
-            Err(DockerError::Cancelled("pull".into()))
-        });
-        let first_id = first.flight_id();
-        assert_eq!(running_flight_id(&retried), Some(first_id));
-        let (answer_tx, answer) = mpsc::channel();
-        std::thread::spawn({
-            let retried = retried.clone();
-            move || answer_tx.send(cancel(&retried, None, DEADLINE).unwrap())
-        });
-        killed
-            .recv_timeout(DEADLINE)
-            .expect("the cancel kills the pull");
-        assert!(matches!(state(&retried), PullState::Running(_)));
-        assert_eq!(
-            running_flight_id(&retried),
-            None,
-            "a killed pull can't be joined, so it has no id to match"
-        );
-
-        let (retry_release_tx, retry_release) = mpsc::channel::<()>();
-        let retry = join_with(retried.clone(), move |_: &PullContext| {
-            let _ = retry_release.recv();
-            Ok(())
-        });
-        assert_ne!(retry.flight_id(), first_id);
-        release_tx.send(()).unwrap();
-        assert_eq!(
-            answer.recv_timeout(DEADLINE).expect("the cancel returns"),
-            (PullState::Cancelled, Some(first_id)),
-            "Cancel answers for the pull it cancelled, not the retry"
-        );
-        assert!(matches!(state(&retried), PullState::Running(_)));
-        retry_release_tx.send(()).unwrap();
-        within("the released retry", move || {
-            retry.wait(&CancellationToken::new())
-        })
-        .unwrap();
-        drop(first);
-    }
-
-    #[test]
-    fn a_waiter_dropped_without_waiting_leaves_the_last_cancel_to_kill() {
-        let dropped = key("Docker", "dropped");
-        let (token_tx, token_rx) = mpsc::channel();
-        let first = join_with(dropped.clone(), move |pull: &PullContext| {
-            let kill = pull.kill;
-            token_tx.send(kill.clone()).unwrap();
-            until_killed(kill)?;
-            Err(DockerError::Cancelled("pull".into()))
-        });
-        let kill = token_rx.recv_timeout(DEADLINE).expect("the pull starts");
-        drop(join_with(dropped.clone(), |_: &PullContext| Ok(())));
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-
-        assert!(matches!(
-            within("the last waiter's cancel", move || first.wait(&cancelled)),
-            Err(DockerError::Cancelled(_))
-        ));
-        assert!(
-            kill.is_cancelled(),
-            "the dropped waiter doesn't keep the pull alive"
-        );
-        assert_eq!(
-            state(&dropped),
-            PullState::Idle,
-            "a pull its last waiter left isn't cancelled for anyone"
-        );
     }
 
     #[test]

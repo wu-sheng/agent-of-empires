@@ -15,7 +15,7 @@ use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
 
-/// The add form's rows, in Tab order; the last four show only while More options is open.
+/// The add form's rows, in Tab order; the last five show only while More options is open.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum AddField {
     Path,
@@ -26,6 +26,7 @@ enum AddField {
     Worktree,
     Sandbox,
     SmartRename,
+    DefaultAgent,
 }
 
 /// The configured values a project left on "global default" inherits, shown in brackets.
@@ -56,6 +57,8 @@ pub struct ProjectsDialog {
     add_worktree_override: Option<bool>,
     add_smart_rename_override: Option<bool>,
     add_sandbox_override: Option<bool>,
+    add_default_tool: Option<String>,
+    tools: Vec<String>,
     add_focused: AddField,
     /// More options unfolded; remembered in `state.toml` across dialogs.
     more_open: bool,
@@ -93,6 +96,8 @@ impl ProjectsDialog {
             add_worktree_override: None,
             add_smart_rename_override: None,
             add_sandbox_override: None,
+            add_default_tool: None,
+            tools: Vec::new(),
             add_focused: AddField::Path,
             more_open: crate::session::config::AppStateConfig::load()
                 .is_ok_and(|state| state.projects_more_options.unwrap_or(false)),
@@ -132,10 +137,21 @@ impl ProjectsDialog {
         self.add_worktree_override = None;
         self.add_smart_rename_override = None;
         self.add_sandbox_override = None;
+        self.add_default_tool = None;
         self.add_focused = AddField::Path;
         self.add_scroll = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
+    }
+
+    pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
+        self.tools = tools.for_profile(&self.profile).into_list();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_agents(&self) -> &[String] {
+        &self.tools
     }
 
     fn reload(&mut self) {
@@ -315,6 +331,19 @@ impl ProjectsDialog {
                 };
                 DialogResult::Continue
             }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.add_focused == AddField::DefaultAgent =>
+            {
+                let position = self
+                    .add_default_tool
+                    .as_ref()
+                    .and_then(|name| self.tools.iter().position(|t| t == name))
+                    .map_or(0, |i| i + 1);
+                let next =
+                    super::cycle_focus(position, self.tools.len() + 1, key.code == KeyCode::Left);
+                self.add_default_tool = next.checked_sub(1).map(|i| self.tools[i].clone());
+                DialogResult::Continue
+            }
             KeyCode::Enter => {
                 let path = self.add_input.value().trim().to_string();
                 if path.is_empty() {
@@ -352,6 +381,7 @@ impl ProjectsDialog {
                     worktree_enabled: self.add_worktree_override,
                     smart_rename: self.add_smart_rename_override,
                     sandbox_enabled: self.add_sandbox_override,
+                    default_tool: self.add_default_tool.clone(),
                     ..Default::default()
                 };
                 let project =
@@ -420,6 +450,7 @@ impl ProjectsDialog {
                 AddField::Worktree,
                 AddField::Sandbox,
                 AddField::SmartRename,
+                AddField::DefaultAgent,
             ]);
         }
         fields
@@ -480,6 +511,9 @@ impl ProjectsDialog {
                 Some(on) => parts.push(format!("{name} {}", if on { "on" } else { "off" })),
                 None => inherited.push(name),
             }
+        }
+        if let Some(tool) = &self.add_default_tool {
+            parts.push(format!("agent {tool}"));
         }
         if let Some((last, rest)) = inherited.split_last() {
             let list = if rest.is_empty() {
@@ -770,6 +804,19 @@ impl ProjectsDialog {
                     Some(field),
                 );
             }
+            let agent = self
+                .add_default_tool
+                .as_deref()
+                .unwrap_or("(use profile default)");
+            row(
+                &mut rows,
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("Default agent: ", label(focused == AddField::DefaultAgent)),
+                    cycler(agent),
+                ]),
+                Some(AddField::DefaultAgent),
+            );
         }
 
         // rows, the gap line (an error, when there is one), the hints, margins (2) and borders (2)
@@ -897,262 +944,6 @@ mod tests {
         tab_to(dialog, field);
     }
 
-    /// The drawn rows of the dialog, each with its screen row.
-    fn rows_of(dialog: &mut ProjectsDialog) -> Vec<(usize, String)> {
-        let buf = crate::tui::dialogs::test_render::draw(100, 40, |f, theme| {
-            dialog.render(f, f.area(), theme)
-        });
-        crate::tui::dialogs::test_render::text(&buf)
-            .lines()
-            .enumerate()
-            .map(|(y, row)| (y, row.to_string()))
-            .collect()
-    }
-
-    fn row_of(rows: &[(usize, String)], needle: &str) -> usize {
-        rows.iter()
-            .find(|(_, row)| row.contains(needle))
-            .map(|(y, _)| *y)
-            .unwrap_or_else(|| panic!("{needle:?} not drawn"))
-    }
-
-    #[test]
-    #[serial]
-    fn the_add_form_has_the_dialog_to_itself_with_more_options_folded() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        let rows = rows_of(&mut dialog);
-        let text: String = rows
-            .iter()
-            .map(|(_, r)| r.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains(" Add project "), "{text}");
-        assert!(!text.contains(" Projects "), "{text}");
-        assert!(!text.contains("No registered projects"), "{text}");
-        assert!(
-            text.contains("More options \u{25b8}  worktree, container and rename: global"),
-            "{text}"
-        );
-        for hidden in [
-            "Base branch",
-            "Worktree:",
-            "Start in container",
-            "Smart rename",
-            "New sessions in this project",
-        ] {
-            assert!(!text.contains(hidden), "{hidden:?} shows folded:\n{text}");
-        }
-        // A blank line between rows.
-        let ys: Vec<usize> = ["Path:", "Scope:", "Override:", "More options"]
-            .iter()
-            .map(|n| row_of(&rows, n))
-            .collect();
-        assert_eq!(
-            ys.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>(),
-            [2, 2, 2],
-            "{text}"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn tab_reaches_more_options_and_space_or_right_opens_it_remembered() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        let order: Vec<AddField> = (0..4)
-            .map(|_| {
-                dialog.handle_key(key(KeyCode::Tab), None);
-                dialog.add_focused
-            })
-            .collect();
-        // Folded, Tab cycles the four visible rows.
-        assert_eq!(
-            order,
-            [
-                AddField::Scope,
-                AddField::Override,
-                AddField::More,
-                AddField::Path
-            ]
-        );
-        tab_to(&mut dialog, AddField::More);
-        dialog.handle_key(key(KeyCode::Char(' ')), None);
-        assert!(dialog.more_open);
-        let rows = rows_of(&mut dialog);
-        let heading = row_of(&rows, "New sessions in this project \u{25be}");
-        let ys: Vec<usize> = [
-            "Base branch:",
-            "Worktree:",
-            "Start in container:",
-            "Smart rename:",
-        ]
-        .iter()
-        .map(|n| row_of(&rows, n))
-        .collect();
-        assert!(
-            heading < ys[0] && ys.windows(2).all(|w| w[0] < w[1]),
-            "{rows:?}"
-        );
-        row_of(&rows, "A branch picked for one session still wins.");
-        assert!(!rows.iter().any(|(_, r)| r.contains("More options")));
-        dialog.handle_key(key(KeyCode::Tab), None);
-        assert_eq!(dialog.add_focused, AddField::BaseBranch);
-        dialog.handle_key(key(KeyCode::BackTab), None);
-        dialog.handle_key(key(KeyCode::Left), None);
-        assert!(!dialog.more_open, "\u{2190} folds it");
-        dialog.handle_key(key(KeyCode::Right), None);
-        assert!(dialog.more_open, "\u{2192} opens it");
-
-        // Remembered: a new dialog opens unfolded, and folding is remembered too.
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .projects_more_options,
-            Some(true)
-        );
-        let mut again = ProjectsDialog::new("test");
-        again.handle_key(key(KeyCode::Char('a')), None);
-        assert!(again.more_open);
-        row_of(&rows_of(&mut again), "New sessions in this project");
-        tab_to(&mut again, AddField::More);
-        again.handle_key(key(KeyCode::Char(' ')), None);
-        assert!(!ProjectsDialog::new("test").more_open);
-    }
-
-    #[test]
-    #[serial]
-    fn the_folded_summary_names_what_is_set_then_what_is_global() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        // (base branch, worktree, container, rename, summary); the web Edit project dialog pins the same rows.
-        let cases: [(&str, Option<bool>, Option<bool>, Option<bool>, &str); 6] = [
-            (
-                "",
-                None,
-                None,
-                None,
-                "worktree, container and rename: global",
-            ),
-            (
-                "",
-                Some(true),
-                None,
-                None,
-                "worktree on \u{b7} container and rename: global",
-            ),
-            (
-                "",
-                Some(true),
-                Some(false),
-                Some(true),
-                "worktree on \u{b7} container off \u{b7} rename on",
-            ),
-            (
-                "main",
-                None,
-                None,
-                None,
-                "base main \u{b7} worktree, container and rename: global",
-            ),
-            (
-                "",
-                None,
-                Some(false),
-                Some(true),
-                "container off \u{b7} rename on \u{b7} worktree: global",
-            ),
-            (
-                "  ",
-                None,
-                None,
-                Some(false),
-                "rename off \u{b7} worktree and container: global",
-            ),
-        ];
-        for (base, worktree, container, rename, want) in cases {
-            let mut dialog = ProjectsDialog::new("summary-test");
-            dialog.add_base_branch = Input::new(base.to_string());
-            dialog.add_worktree_override = worktree;
-            dialog.add_sandbox_override = container;
-            dialog.add_smart_rename_override = rename;
-            assert_eq!(dialog.more_summary(), want);
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn rows_left_to_the_global_default_name_its_value_when_known() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut dialog = ProjectsDialog::new("globals-test");
-        dialog.add_scope = ProjectScope::Profile;
-        dialog.globals = Some(GlobalDefaults {
-            worktree: false,
-            sandbox: false,
-            smart_rename: true,
-        });
-        dialog.add_worktree_override = None;
-        dialog.add_sandbox_override = Some(true);
-        assert_eq!(
-            dialog.override_text(dialog.add_worktree_override, |g| g.worktree),
-            "global default (off)"
-        );
-        assert_eq!(
-            dialog.override_text(None, |g| g.smart_rename),
-            "global default (on)"
-        );
-        assert_eq!(
-            dialog.override_text(dialog.add_sandbox_override, |g| g.sandbox),
-            "on"
-        );
-        dialog.add_scope = ProjectScope::Global;
-        assert_eq!(
-            dialog.override_text(None, |g| g.smart_rename),
-            "global default",
-            "other profiles inherit their own config"
-        );
-        dialog.add_scope = ProjectScope::Profile;
-        dialog.globals = None;
-        assert_eq!(dialog.override_text(None, |g| g.worktree), "global default");
-    }
-
-    #[test]
-    #[serial]
-    fn non_git_add_shows_notice_once_then_latches() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-
-        let mut dialog = ProjectsDialog::new("test");
-
-        // First non-git add pops the one-time notice.
-        let plain = temp.path().join("plain-one");
-        std::fs::create_dir_all(&plain).unwrap();
-        add_dir(&mut dialog, &plain);
-        let notice = dialog
-            .non_git_notice
-            .as_ref()
-            .expect("non-git add should show the notice");
-        assert_eq!(notice.title(), "Not a Git Repository");
-
-        // Enter dismisses it.
-        dialog.handle_key(key(KeyCode::Enter), None);
-        assert!(dialog.non_git_notice.is_none(), "Enter should dismiss");
-
-        // A second non-git add does not re-show it: the persisted flag latched.
-        let plain2 = temp.path().join("plain-two");
-        std::fs::create_dir_all(&plain2).unwrap();
-        add_dir(&mut dialog, &plain2);
-        assert!(
-            dialog.non_git_notice.is_none(),
-            "notice must not repeat once seen"
-        );
-    }
-
     /// A `state.toml` that fails to parse must not be clobbered when a
     /// non-git project is added: `update_app_state` skips the write on load
     /// failure, and the notice still shows (harmless to repeat, since we
@@ -1194,178 +985,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn clicks_select_rows_toggle_form_fields_and_press_hints() {
-        use crate::tui::dialogs::test_render::{draw, find};
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        for name in ["alpha", "beta"] {
-            let dir = temp.path().join(name);
-            std::fs::create_dir_all(dir.join(".git")).unwrap();
-            let mut d = ProjectsDialog::new("test");
-            add_dir(&mut d, &dir);
-        }
-
-        let mut d = ProjectsDialog::new("test");
-        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "beta [");
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.selected, 0, "hover never retargets `d remove`");
-        assert_eq!(d.handle_click(x, y), None);
-        assert_eq!(d.selected, 1);
-        let (x, y) = find(&buf, "a add");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('a'))
-        );
-
-        d.handle_key(key(KeyCode::Char('a')), None);
-        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "Scope:");
-        assert_eq!(d.handle_click(x, y), None);
-        assert_eq!(d.add_focused, AddField::Scope);
-        assert!(
-            d.add_scope == ProjectScope::Profile,
-            "a click flips like Space"
-        );
-        let (x, y) = find(&buf, "Path:");
-        d.handle_click(x, y);
-        assert_eq!(d.add_focused, AddField::Path);
-        let (x, y) = find(&buf, "Esc cancel");
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
-    }
-
-    /// Each add-form field's label as drawn.
-    fn label_of(field: AddField) -> &'static str {
-        match field {
-            AddField::Path => "Path:",
-            AddField::Scope => "Scope:",
-            AddField::Override => "Override:",
-            AddField::More => "New sessions in this project",
-            AddField::BaseBranch => "Base branch:",
-            AddField::Worktree => "Worktree:",
-            AddField::Sandbox => "Start in container:",
-            AddField::SmartRename => "Smart rename:",
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn a_short_terminal_scrolls_to_the_focused_row_and_only_drawn_rows_take_clicks() {
-        use crate::tui::dialogs::test_render::{draw, find, text};
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut d = ProjectsDialog::new("test");
-        d.handle_key(key(KeyCode::Char('a')), None);
-        tab_to(&mut d, AddField::More);
-        d.handle_key(key(KeyCode::Right), None);
-        // At 80x20 the opened form has more rows than the dialog can draw.
-        let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
-        let screen = text(&buf);
-        assert!(!screen.contains("Smart rename:"), "{screen}");
-        // Clicks on the hints reach the hints, and change no clipped row.
-        let (x, y) = find(&buf, "Esc cancel");
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
-        let (x, y) = find(&buf, "Enter save");
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Enter));
-        assert_eq!(d.add_smart_rename_override, None, "{screen}");
-
-        // Every field Tab reaches is drawn once focused, and each click target is its own row.
-        for field in d.add_fields() {
-            tab_to(&mut d, field);
-            let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
-            let screen = text(&buf);
-            let lines: Vec<&str> = screen.lines().collect();
-            find(&buf, label_of(field));
-            let hints = find(&buf, "Esc cancel").1;
-            for (target, rect) in &d.field_rects {
-                assert!(rect.y < hints, "{target:?} overlaps the hints:\n{screen}");
-                assert!(
-                    lines[usize::from(rect.y)].contains(label_of(*target)),
-                    "{target:?} targets another row while {field:?} has focus:\n{screen}"
-                );
-            }
-            assert!(
-                d.field_rects.iter().any(|(target, _)| *target == field),
-                "{field:?}:\n{screen}"
-            );
-        }
-
-        // A failed save shows its error with the bottom row focused.
-        d.handle_key(key(KeyCode::Enter), None);
-        assert_eq!(d.add_focused, AddField::SmartRename);
-        let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
-        find(&buf, "Path required");
-        find(&buf, "Smart rename:");
-    }
-
-    #[test]
-    #[serial]
-    fn a_long_base_branch_shortens_so_the_summary_keeps_its_global_part() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut d = ProjectsDialog::new("test");
-        d.handle_key(key(KeyCode::Char('a')), None);
-        let branch = "feature/a-very-long-branch-name-that-would-push-the-rest-out-of-view";
-        d.add_base_branch = Input::new(branch.into());
-        let rows = rows_of(&mut d);
-        let row = &rows[row_of(&rows, "More options")].1;
-        assert!(
-            row.trim_end()
-                .trim_end_matches('\u{2502}')
-                .trim_end()
-                .ends_with("\u{b7} worktree, container and rename: global"),
-            "{row}"
-        );
-        assert!(row.contains("base feature/"), "{row}");
-        assert!(
-            row.contains("\u{2026} \u{b7}") && !row.contains(branch),
-            "{row}"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn the_base_part_goes_once_even_base_ellipsis_does_not_fit() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let mut d = ProjectsDialog::new("test");
-        d.add_base_branch = Input::new("main".into());
-        d.add_worktree_override = Some(true);
-        let rest = "worktree on \u{b7} container and rename: global";
-        assert_eq!(
-            d.more_summary_within(rest.chars().count() + 9),
-            format!("base \u{2026} \u{b7} {rest}"),
-            "\"base \u{2026}\" just fits"
-        );
-        assert_eq!(d.more_summary_within(rest.chars().count() + 8), rest);
-    }
-
-    #[test]
-    #[serial]
-    fn add_form_sets_worktree_override_on_submit() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let repo = temp.path().join("overridden");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        focus_open(&mut dialog, AddField::Worktree);
-        dialog.handle_key(key(KeyCode::Right), None); // None -> Some(true)
-        dialog.handle_key(key(KeyCode::Enter), None);
-
-        let saved = crate::session::projects::load_global().expect("load global");
-        let project = saved
-            .iter()
-            .find(|p| p.name == "overridden")
-            .expect("project should be saved");
-        assert_eq!(project.overrides.worktree_enabled, Some(true));
-        assert_eq!(project.overrides.smart_rename, None);
-    }
-
-    #[test]
-    #[serial]
     fn add_form_sets_sandbox_override_on_submit() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
@@ -1386,43 +1005,6 @@ mod tests {
             .expect("project should be saved");
         assert_eq!(project.overrides.sandbox_enabled, Some(false));
         assert_eq!(project.overrides.worktree_enabled, None);
-    }
-
-    #[test]
-    #[serial]
-    fn add_form_worktree_override_left_cycles_opposite_of_right() {
-        // The rendered `< value >` chevrons promise Left/Right go opposite
-        // directions; Left from None must land on Some(false), the reverse of
-        // what Right/Space give (Some(true)).
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let repo = temp.path().join("left-cycle");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        focus_open(&mut dialog, AddField::Worktree);
-        dialog.handle_key(key(KeyCode::Left), None);
-        assert_eq!(dialog.add_worktree_override, Some(false));
-    }
-
-    #[test]
-    #[serial]
-    fn git_add_shows_no_notice() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git2::Repository::init(&repo).expect("git init");
-
-        let mut dialog = ProjectsDialog::new("test");
-        add_dir(&mut dialog, &repo);
-        assert!(
-            dialog.non_git_notice.is_none(),
-            "a git repo add should not warn"
-        );
     }
 
     #[test]

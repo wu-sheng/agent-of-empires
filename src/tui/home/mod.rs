@@ -6,6 +6,7 @@ mod creation;
 mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
+mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) mod icons;
 mod input;
@@ -19,6 +20,7 @@ mod operations;
 mod overlays;
 pub(in crate::tui) mod panes;
 mod persistence;
+mod plugin_pages;
 mod pollers;
 mod preview;
 mod profiles;
@@ -29,6 +31,7 @@ mod rows;
 mod sandbox_login;
 mod selection;
 mod send;
+pub(in crate::tui) mod session_filter;
 mod status;
 mod store_move;
 mod suggested;
@@ -44,7 +47,8 @@ use ratatui::prelude::Rect;
 use tui_input::Input;
 
 use crate::session::{
-    append_archived_section, append_archived_section_by_project, append_trash_section,
+    append_archived_section, append_archived_section_by_project, append_hidden_section,
+    append_trash_section,
     config::{load_config, update_app_state, update_config, GroupByMode, SortOrder},
     flatten_tree, flatten_tree_all_profiles, resolve_config_or_warn, DefaultTerminalMode, Group,
     GroupTree, Instance, Item, Storage,
@@ -54,19 +58,20 @@ use crate::tmux::AvailableTools;
 use super::dialogs::ServeView;
 use super::dialogs::{
     AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog, ContextMenuDialog,
-    CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
-    InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
-    ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
-    SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
-    WelcomeDialog, WorktreeNameDialog,
+    CreateHookFailedDialog, ExtensionInstallDialog, GroupDeleteOptionsDialog, GroupPickerDialog,
+    HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog,
+    ProfilePickerDialog, ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog,
+    RestartDialog, SessionFilterDialog, SnoozeDurationDialog, SortPickerDialog,
+    UnifiedDeleteDialog, UpdateConfirmDialog, WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
+use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
+    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
 use self::rows::{project_group_key, project_view_path};
@@ -190,7 +195,7 @@ pub(super) enum NamespaceIntent {
     Plain,
     ProfileCreated(String),
     ProfileDeleted(String),
-    /// `switch` turns the sort to Custom once a move under Name or Newest first commits
+    /// `switch` turns the sort to Custom once a move under any sort but Custom commits
     /// the order on screen with it.
     ReorderSession {
         id: String,
@@ -245,46 +250,69 @@ pub(super) struct PassiveSynced {
 /// last one.
 #[derive(Default)]
 pub(super) struct PendingStructuredInput {
-    completed: Vec<String>,
-    draft: String,
+    completed: Vec<PromptDraft>,
+    draft: PromptDraft,
 }
 
 impl PendingStructuredInput {
+    pub(super) fn push_draft(&mut self, draft: PromptDraft) {
+        self.draft.append(draft, "");
+    }
+
     pub(super) fn push_str(&mut self, text: &str) {
-        self.draft.push_str(text);
+        if !text.is_empty() {
+            self.draft.text.push_str(text);
+            self.draft.id = None;
+        }
     }
 
     pub(super) fn backspace(&mut self) {
-        self.draft.pop();
+        if self.draft.text.pop().is_some() {
+            self.draft.id = None;
+        }
     }
 
     /// An empty Enter submits nothing, matching the composer it replays into,
     /// which trims the text before it decides.
     pub(super) fn submit(&mut self) {
-        if !self.draft.trim().is_empty() {
+        if !self.draft.text.trim().is_empty() {
             self.completed.push(std::mem::take(&mut self.draft));
         }
     }
 
-    pub(super) fn into_parts(self) -> (Vec<String>, String) {
+    pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
         (self.completed, self.draft)
     }
 
     #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
-        Self { completed, draft }
+        Self {
+            completed: completed
+                .into_iter()
+                .map(|text| PromptDraft { text, id: None })
+                .collect(),
+            draft: PromptDraft {
+                text: draft,
+                id: None,
+            },
+        }
     }
 
     /// Every buffered prompt, one per line, the way the replay types them into
     /// the composer.
     #[cfg(test)]
     pub(super) fn text(&self) -> String {
-        let mut text = self.completed.join("\n");
-        if !self.draft.is_empty() {
+        let mut text = self
+            .completed
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !self.draft.text.is_empty() {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&self.draft);
+            text.push_str(&self.draft.text);
         }
         text
     }
@@ -293,6 +321,8 @@ impl PendingStructuredInput {
 pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
+    pub recovery: Option<crate::tui::session_feed::RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
     pub lease: crate::tui::session_feed::NativeLease,
     /// What the caller asked to do with this pane once it was ready.
     pub intent: crate::tui::home::panes::PaneIntent,
@@ -350,6 +380,7 @@ pub struct HomeView {
     pub(super) sort_order: SortOrder,
     pub(super) group_by: GroupByMode,
     pub(super) row_tag_mode: crate::session::config::RowTagMode,
+    pub(super) one_letter_profile_tags: bool,
     pub(super) show_activity_age: bool,
     pub(super) show_structured_badge: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
@@ -357,7 +388,6 @@ pub struct HomeView {
     pub(super) agent_clipboard_forward: bool,
     pub(super) hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks,
     pub(super) vt_live_enabled: bool,
-    pub(super) profile_default_attach_mode: crate::session::AttachMode,
     pub(super) project_group_collapsed: HashMap<String, bool>,
     pub(super) registered_projects: Vec<crate::session::Project>,
 
@@ -390,6 +420,14 @@ pub struct HomeView {
     pub(super) pending_repo_trust_recovery: Option<CreateHookFailedDialog>,
     pub(super) hooks_install_dialog: Option<HooksInstallDialog>,
     pub(super) pending_hooks_install_data: Option<NewSessionData>,
+    /// The first-use offer for the agent's companion extension, and the
+    /// creation it holds until the user answers.
+    pub(super) extension_install_dialog: Option<ExtensionInstallDialog>,
+    pub(super) pending_extension_install_data: Option<NewSessionData>,
+    /// The Daemon's answer to the offer asked for a pending creation.
+    pub(super) pending_extension_offer: Option<PendingExtensionOffer>,
+    /// The answer on its way to the Daemon, and what to report when it lands.
+    pub(super) pending_extension_decision: Option<PendingExtensionDecision>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) welcome_dialog: Option<WelcomeDialog>,
@@ -438,6 +476,10 @@ pub struct HomeView {
     pub(super) telemetry_ask: bool,
     /// Click targets on that line: `true` shares, `false` declines.
     pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
+    /// Pending setting notices the schema can describe, oldest first; the first one shows.
+    pub(super) setting_notices: Vec<crate::session::config::SettingNotice>,
+    /// Click target of `dismiss` on that line while it is drawn.
+    pub(super) setting_notice_dismiss: Option<Rect>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
     pub(super) tips_unseen: usize,
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
@@ -483,6 +525,7 @@ pub struct HomeView {
     pub(super) passive_fleet_armed: Option<Vec<(String, u16, u16)>>,
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
+    hover_preview: hover_preview::HoverPreview,
     pub(super) pending_paste: Option<String>,
     /// Input for a row whose mount is still connecting, split at each Enter.
     pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
@@ -532,6 +575,8 @@ pub struct HomeView {
     pub(super) detection: crate::acp::quickstart::Detection,
 
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    /// Daemon-resolved provider display names for sessions started from a suggestion.
+    pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
     pub(super) show_shortcut_bar: bool,
     pub(super) preview_link_prefixes: Vec<String>,
@@ -557,6 +602,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Display-only child rows under a structured session's row, with the
+    /// session's total subagent count, by session id.
+    pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
     pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
     // Daemon start reservations: the daemon runs the start and its canonical
@@ -670,6 +718,7 @@ pub struct HomeView {
     pub(super) split_capture_worker: Option<live_send::LiveCaptureWorker>,
     pub(super) split_capture_target: Option<String>,
     pub(super) archived_section_collapsed: bool,
+    pub(super) hidden_section_collapsed: bool,
 
     /// Stopped sessions inside groups are left out of the sidebar, for this run only.
     pub(super) hide_stopped_in_groups: bool,
@@ -677,9 +726,15 @@ pub struct HomeView {
     pub(super) hide_snoozed_with_stopped: bool,
     /// Show only the sessions that need you, in their usual places.
     pub(super) needs_you_only: bool,
+    /// The Statuses and Agents the Filter dialog keeps, for this run only.
+    pub(super) sessions_filter: session_filter::SessionsFilter,
+    pub(super) session_filter_dialog: Option<SessionFilterDialog>,
     /// The selected session the needs-you filter keeps listed after it stops needing you,
     /// until the selection leaves it.
     pub(super) needs_you_kept: Option<String>,
+    /// The selected session the Filter dialog keeps listed after its picks no longer carry it,
+    /// until the selection leaves it.
+    pub(super) sessions_filter_kept: Option<String>,
     /// While stopped sessions are hidden, each group header's full count, keyed by path and
     /// profile, so the header can show `visible/total`.
     pub(super) group_totals: HashMap<(String, Option<String>), usize>,
@@ -721,6 +776,24 @@ pub struct HomeView {
     pub(super) watcher_config_refresh_count: std::sync::atomic::AtomicU64,
     pub(super) reload_failure_state: ReloadFailureState,
     pub(super) pending_watcher_theme: Option<String>,
+}
+
+/// The offer request for a creation waiting on the Daemon's answer.
+pub(super) struct PendingExtensionOffer {
+    pub(super) data: NewSessionData,
+    pub(super) result:
+        std::sync::mpsc::Receiver<Result<Option<crate::daemon::AgentExtensionOffer>, String>>,
+}
+
+/// The companion extension answer sent to the Daemon.
+pub(super) struct PendingExtensionDecision {
+    pub(super) result: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub(super) display_name: String,
+    pub(super) is_update: bool,
+    /// False when the user skipped, so only an install reports an outcome.
+    pub(super) installed: bool,
+    /// Creation waits for the answer so the first session sees the files.
+    pub(super) data: NewSessionData,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.

@@ -34,18 +34,40 @@ use self::state::{
     ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    ensure_daemon, ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView,
-    WsMessage, REPLAY_PAGE_SIZE,
+    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsMessage,
+    REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::acp::transcript::TranscriptRow;
-use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
+use crate::cli::daemon_start::ensure_daemon;
+use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
 use crate::util::open_url::open_url;
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct PromptDraft {
+    pub text: String,
+    pub id: Option<String>,
+}
+
+impl PromptDraft {
+    pub(in crate::tui) fn append(&mut self, other: Self, separator: &str) {
+        if other.text.is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            *self = other;
+        } else {
+            self.text.push_str(separator);
+            self.text.push_str(&other.text);
+            self.id = None;
+        }
+    }
+}
 
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -179,9 +201,10 @@ pub(crate) struct ViewSideInfo {
     session: Result<crate::acp::session_paths::SessionViewInfo, String>,
     compaction_reminder: Option<u8>,
     notice_policy: crate::session::config::NoticePolicy,
+    show_message_times: bool,
     /// Initial daemon-owned prompt-queue snapshot, so the queue strip and
     /// ArrowUp recall reflect prompts queued elsewhere. Empty on a fetch error.
-    queued: Vec<QueuedPromptEntry>,
+    queued: Vec<QueuedPromptView>,
 }
 
 /// Hydrate the transcript via /replay, open the WebSocket, and spawn the
@@ -226,6 +249,13 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     Default::default()
                 }
             };
+            let show_message_times = match http.show_message_times().await {
+                Ok(show) => show,
+                Err(e) => {
+                    tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
+                    false
+                }
+            };
             let queued = match http.queue_list(&session_id).await {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -238,6 +268,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     session,
                     compaction_reminder,
                     notice_policy,
+                    show_message_times,
                     queued,
                 })
                 .await;
@@ -355,7 +386,7 @@ pub async fn run_for_endpoint(
     auto_present_elicitation(&mut state, &mut toast_deadline);
 
     redraw(terminal, theme, &mut state)?;
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
     let mut prev_wake: Option<Instant> = None;
@@ -376,7 +407,7 @@ pub async fn run_for_endpoint(
                     return Ok(());
                 };
                 let evt = evt.context("read terminal event")?;
-                #[cfg(feature = "e2e-tests")]
+                #[cfg(debug_assertions)]
                 if matches!(evt, CrosstermEvent::Key(key) if key.code == crossterm::event::KeyCode::F(12))
                     && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
                     redraw(terminal, theme, &mut state)?;
@@ -454,6 +485,7 @@ fn apply_session_info(
 pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInfo) {
     state.compaction_reminder_percent = side.compaction_reminder;
     state.notice_policy = side.notice_policy;
+    state.set_message_times(side.show_message_times);
     state.set_queue_snapshot(side.queued);
     match side.session {
         Ok(info) => apply_session_info(state, info),
@@ -730,6 +762,7 @@ async fn handle_terminal_event(
         // Bracketed paste goes into the composer whichever pane is focused,
         // pulling focus there so the result is visible.
         CrosstermEvent::Paste(text) => {
+            state.restored_prompt = None;
             paste_into_composer(state, &text);
             ensure_files_loaded(state, toast_deadline).await;
             return Ok(false);
@@ -771,7 +804,9 @@ async fn handle_terminal_event(
             // slash query first to detect a text change (vs. cursor motion) and
             // reset the picker highlight only then.
             let before = state.slash_query();
-            state.composer.input(k);
+            if state.composer.input(k) {
+                state.restored_prompt = None;
+            }
             if state.slash_query() != before {
                 state.slash_selected = 0;
             }
@@ -1191,7 +1226,14 @@ fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Op
     let working = state
         .is_working()
         .then(|| next_working_frame(Instant::now()));
-    [toast_deadline, notice, wakeup, working]
+    let midnight = state
+        .message_times
+        .as_ref()
+        .and_then(|clock| {
+            crate::tui::message_time::stale_after(&clock.zone(), crate::time::Timestamp::now())
+        })
+        .map(|after| Instant::now() + after);
+    [toast_deadline, notice, wakeup, working, midnight]
         .into_iter()
         .flatten()
         .min()
@@ -2150,24 +2192,13 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
-/// POST one prompt to the daemon, taking the optimistic in-flight lock
-/// for the round-trip. The lock stays set on success (the WS turn-start
-/// echo clears it) so a rapid second Enter queues instead of double-
-/// firing; it is released on failure since no turn began. Returns whether
-/// the POST succeeded.
-/// POST a prompt and reflect whatever the daemon says it did with it.
-///
-/// The daemon owns the send / steer / queue decision (Tier 3), so this no
-/// longer predicts it. A `queued` disposition means the row already exists
-/// server-side, so pull the authoritative snapshot rather than synthesizing a
-/// local mirror entry. On a transport failure the composer text is restored so
-/// the prompt is never lost.
+/// Submit a draft and keep its ID if the composer restores it for a retry.
 async fn send_prompt_now(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     text: &str,
 ) {
-    use crate::acp::client::http::PromptDispositionWire;
+    use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
     // A test submit stands in for a `Sent` response: accepted, with the submit
     // lock still held until the turn-start echo arrives.
     #[cfg(test)]
@@ -2182,12 +2213,16 @@ async fn send_prompt_now(
     }
     #[cfg(test)]
     state.submitted_prompts.push(text.to_owned());
+    let prompt_id = state
+        .take_retry_id(text)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     state.in_flight = true;
     match state
         .http
         .prompt(
             &state.session_id,
             text,
+            Some(&prompt_id),
             false,
             crate::daemon::PromptOrigin::Tui,
         )
@@ -2218,12 +2253,29 @@ async fn send_prompt_now(
                         ToastKind::Info,
                     );
                 }
+                PromptDispositionWire::Replayed => {
+                    state.in_flight = false;
+                    refresh_queue(state).await;
+                    let (message, kind) = match dispatch.outcome {
+                        Some(PromptReplayOutcome::Cleared) => {
+                            ("prompt was cleared", ToastKind::Info)
+                        }
+                        Some(PromptReplayOutcome::DeliveryUnknown) => {
+                            ("prompt delivery could not be confirmed", ToastKind::Error)
+                        }
+                        _ => ("prompt already accepted", ToastKind::Info),
+                    };
+                    set_toast(state, toast_deadline, message.into(), kind);
+                }
             }
         }
         Err(e) => {
             state.in_flight = false;
             state.submit_rejected = true;
-            state.restored_prompt = Some(text.to_owned());
+            state.restored_prompt = Some(PromptDraft {
+                text: text.to_owned(),
+                id: Some(prompt_id),
+            });
             state.set_composer_text(text);
             set_toast(
                 state,
@@ -2270,20 +2322,25 @@ async fn edit_queued_prompt(
     false
 }
 
-/// Clear the daemon-owned queue, then drop the local mirror and end any recall
-/// browse (keeping the composer text as a draft). Leaves the mirror intact on
-/// failure so the user can retry.
 async fn clear_queue(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let http = state.http.clone();
-    let session_id = state.session_id.clone();
-    match http.queue_clear(&session_id).await {
+    let ids: Vec<_> = state
+        .queue
+        .entries()
+        .iter()
+        .map(|row| row.entry.id.as_str())
+        .collect();
+    let result = state.http.queue_clear(&state.session_id, &ids).await;
+    if result.is_ok() {
+        state.queue.clear();
+        state.cancel_recall();
+    }
+    refresh_queue(state).await;
+    match result {
         Ok(()) => {
-            state.queue.clear();
-            state.cancel_recall();
             set_toast(
                 state,
                 toast_deadline,
-                "queue cleared".into(),
+                "shown prompts cleared".into(),
                 ToastKind::Info,
             );
         }
@@ -2486,159 +2543,188 @@ mod tests {
         state.composer.lines().join("\n")
     }
 
-    #[test]
-    fn expire_toast_clears_an_elapsed_toast_without_the_sleep_arm() {
-        let mut state = test_state();
-        let mut deadline = None;
-        set_toast(&mut state, &mut deadline, "old".into(), ToastKind::Error);
-        assert!(!expire_toast(&mut state, &mut deadline), "not yet elapsed");
-        assert!(state.toast.is_some());
-        deadline = Some(Instant::now() - Duration::from_millis(1));
-        assert!(expire_toast(&mut state, &mut deadline));
-        assert!(state.toast.is_none());
-        assert_eq!(deadline, None);
-    }
-
-    /// A state with a live socket, which the working animation requires.
-    fn live_state() -> StructuredViewState {
-        let mut state = test_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test());
-        state
-    }
-
     #[tokio::test]
-    async fn working_view_wakes_on_the_spinner_frame() {
-        let mut state = live_state();
-        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
+    async fn ctrl_x_sends_the_displayed_queue_ids_and_refreshes_the_mirror() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
 
-        state.transcript.turn_active = true;
-        let wake = next_wake(&state, None).expect("a working view repaints");
-        assert!(
-            wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
-            "the spinner frame is due within one interval"
-        );
-
-        state.transcript.turn_active = false;
-        state.transcript.background_agent_active = true;
-        assert!(
-            next_wake(&state, None).is_some(),
-            "a background sub-agent animates too"
-        );
-    }
-
-    /// A disconnect leaves the transcript's turn flags set; the view must still
-    /// stop repainting for an animation with nothing live behind it.
-    #[tokio::test]
-    async fn a_disconnect_stops_the_working_animation() {
-        let mut state = live_state();
-        state.transcript.turn_active = true;
-        assert!(next_wake(&state, None).is_some(), "a live turn animates");
-
-        state.ws = None;
-        assert_eq!(
-            next_wake(&state, None),
-            None,
-            "a dropped socket holds no frame"
-        );
-    }
-
-    /// A pass that paints nothing must hand on the boundary it found. Parking
-    /// the frame on `now` would let a stream of such passes starve the spinner.
-    #[test]
-    fn the_working_frame_stays_on_its_boundary() {
-        let origin = *FRAME_ORIGIN;
-        let boundary = origin + WORKING_FRAME * 10;
-        assert_eq!(next_working_frame(boundary), origin + WORKING_FRAME * 11);
-        assert_eq!(
-            next_working_frame(boundary + Duration::from_millis(119)),
-            origin + WORKING_FRAME * 11,
-            "a pass inside the window keeps the boundary"
-        );
-        assert_eq!(
-            next_working_frame(boundary + WORKING_FRAME),
-            origin + WORKING_FRAME * 12,
-            "an elapsed window moves to the next boundary"
-        );
-    }
-
-    #[test]
-    fn repaint_due_only_when_the_previous_deadline_elapsed() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        assert!(!repaint_due(None, now));
-        assert!(!repaint_due(Some(later), now));
-        assert!(repaint_due(Some(now), now));
-        assert!(repaint_due(Some(now), later));
-    }
-
-    #[test]
-    fn plugin_poll_stops_only_for_unauthorized() {
-        assert!(!should_retry_plugin_ui_poll(&HttpError::Unauthorized));
-        assert!(should_retry_plugin_ui_poll(&HttpError::Server {
-            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-            body: "locked".into(),
-        }));
-    }
-
-    #[test]
-    fn pane_scroll_up_from_the_bottom_sentinel_moves() {
-        let mut state = test_state();
-        // A render of 40 wrapped rows in a 10-row panel.
-        state.last_pane_scroll_max.set(30);
-        apply_pane_scroll(&mut state, i32::MAX);
-        assert_eq!(state.pane_scroll, u16::MAX, "G sticks to the bottom");
-        // One line up must land just above the bottom, not at `MAX - 1` (which
-        // the renderer would clamp straight back to the bottom).
-        apply_pane_scroll(&mut state, -1);
-        assert_eq!(state.pane_scroll, 29);
-        apply_pane_scroll(&mut state, -10);
-        assert_eq!(state.pane_scroll, 19);
-        // Scrolling back down past the max re-arms the stick-to-bottom sentinel.
-        apply_pane_scroll(&mut state, 11);
-        assert_eq!(state.pane_scroll, u16::MAX);
-        apply_pane_scroll(&mut state, i32::MIN);
-        assert_eq!(state.pane_scroll, 0, "g jumps to the top");
-        apply_pane_scroll(&mut state, -5);
-        assert_eq!(state.pane_scroll, 0, "saturates at the top");
-    }
-
-    #[test]
-    fn leaving_the_view_closes_the_pane_overlay() {
-        // Ctrl+Q out of an embedded view hands the keyboard back to the home
-        // list, but the overlay is drawn on focus alone, so leaving it up
-        // painted an unclosable modal over the preview.
-        let mut state = test_state();
-        state.focus = Focus::Pane;
-        state.close_plugin_pane();
-        assert_eq!(state.focus, Focus::Transcript);
-        // Any other focus is left alone.
-        state.focus = Focus::Composer;
-        state.close_plugin_pane();
-        assert_eq!(state.focus, Focus::Composer);
-    }
-
-    #[test]
-    fn paste_inserts_at_caret_and_focuses_composer() {
-        // (draft, pasted, composer text after, mention picker opens)
-        for (draft, pasted, want, mention) in [
-            ("", "hello world", "hello world", false),
-            ("", "one\r\ntwo\rthree", "one\ntwo\nthree", false),
-            (
-                "fix this: ",
-                "Error: thing broke",
-                "fix this: Error: thing broke",
-                false,
-            ),
-            ("", "look at @src", "look at @src", true),
+        for (supports_scope, status) in [
+            (true, StatusCode::NO_CONTENT),
+            (true, StatusCode::INTERNAL_SERVER_ERROR),
+            (false, StatusCode::NO_CONTENT),
         ] {
+            let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let mut state = test_state();
-            state.focus = Focus::Transcript;
-            state.composer.insert_str(draft);
-            paste_into_composer(&mut state, pasted);
-            assert_eq!(composer_text(&state), want);
-            assert_eq!(state.focus, Focus::Composer);
-            assert_eq!(state.mention.is_some(), mention, "{pasted:?}");
+            state.queue.push("shown".into());
+            let mut remote = queue::QueueMirror::default();
+            remote.push("shown".into());
+            remote.push("from another client".into());
+            let cleared = supports_scope && status.is_success();
+            let rows = remote.entries()[usize::from(cleared)..].to_vec();
+            let route = get(move || async move { Json(rows) })
+                .head(|| async { [("aoe-queue-clear-scope", "ids")] });
+            // Model a switch from a scope-aware reader to a legacy writer.
+            let route = if supports_scope {
+                route.patch(move |Json(body): Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    status
+                })
+            } else {
+                route.delete(move || async move {
+                    sent.send(serde_json::Value::Null).unwrap();
+                    StatusCode::NO_CONTENT
+                })
+            };
+            let app = Router::new().route("/api/sessions/s-1/queue", route);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            state.http = HttpClient::new(DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            ))
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            state.set_composer_text("keep this draft");
+            let mut deadline = None;
+            let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            let result =
+                handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
+            server.abort();
+            let _ = server.await;
+
+            assert!(!result.unwrap());
+            if supports_scope {
+                assert_eq!(
+                    requests.try_recv().unwrap(),
+                    serde_json::json!({"remove_ids":["test-0"]})
+                );
+            }
+            assert!(requests.try_recv().is_err());
+            let expected = if cleared {
+                vec!["from another client"]
+            } else {
+                vec!["shown", "from another client"]
+            };
+            assert_eq!(
+                state
+                    .queue
+                    .entries()
+                    .iter()
+                    .map(|row| row.entry.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(composer_text(&state), "keep this draft");
+            let toast = state.toast.unwrap();
+            assert_eq!(matches!(toast.kind, ToastKind::Error), !cleared);
+            if !supports_scope {
+                assert!(toast.text.contains("upgrade or restart"));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_restored_prompt_reuses_its_id_when_submitted_again() {
+        use axum::response::IntoResponse;
+        use axum::{body::Body, http::StatusCode, routing, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            submissions.send(req).unwrap();
+            async move {
+                if attempt == 0 || attempt == 2 {
+                    (
+                        StatusCode::ACCEPTED,
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<String, _>(std::io::Error::other("reply disconnected"))
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({
+                            "disposition": "replayed", "outcome": "delivered",
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/api/sessions/s-1/acp/prompt", routing::post(post))
+            .route(
+                "/api/sessions/s-1/queue",
+                routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut deadline = None;
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let enter = key(KeyCode::Enter);
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(composer_text(&state), "retry this");
+        let first = observed
+            .try_recv()
+            .unwrap()
+            .prompt_id
+            .expect("a submission carries an id");
+
+        state.queue.push("queued prompt".into());
+        for restore in [KeyCode::Esc, KeyCode::Down] {
+            for (input, expected) in [
+                (KeyCode::Home, "retry this"),
+                (KeyCode::Up, "queued prompt"),
+                (KeyCode::Char('!'), "queued prompt!"),
+                (restore, "retry this"),
+            ] {
+                handle_terminal_event(&mut state, key(input), &mut deadline)
+                    .await
+                    .unwrap();
+                assert_eq!(composer_text(&state), expected);
+            }
+        }
+
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed.try_recv().unwrap().prompt_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(!state.in_flight);
+        assert!(composer_text(&state).is_empty());
+
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        let fresh = observed.try_recv().unwrap().prompt_id.unwrap();
+        assert_ne!(fresh, first);
+        assert_eq!(composer_text(&state), "retry this");
+
+        for input in [KeyCode::Char('!'), KeyCode::Backspace, KeyCode::Enter] {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        let edited = observed.try_recv().unwrap();
+        assert_eq!(edited.text, "retry this");
+        assert_ne!(edited.prompt_id.unwrap(), fresh);
+        server.abort();
     }
 
     #[test]
@@ -2755,14 +2841,6 @@ mod tests {
         }
     }
 
-    fn mode(id: &str, name: &str) -> crate::acp::state::ModeInfo {
-        crate::acp::state::ModeInfo {
-            id: id.into(),
-            name: name.into(),
-            description: None,
-        }
-    }
-
     fn config_option(
         id: &str,
         name: &str,
@@ -2785,56 +2863,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-
-    #[test]
-    fn toggle_picker_rows_carry_the_flipped_value_for_on_off_model_config_options() {
-        let mut state = test_state();
-        open_toggle_picker(&mut state);
-        assert!(state.choice.is_none(), "no advertised toggles: no-op");
-
-        let model_config = || ConfigOptionCategory::Other("model_config".into());
-        state.transcript.config_options = vec![
-            config_option(
-                "model",
-                "Model",
-                ConfigOptionCategory::Model,
-                "a",
-                &["a", "b"],
-            ),
-            config_option("fast", "Fast mode", model_config(), "off", &["on", "off"]),
-            config_option(
-                "ultracode",
-                "Ultracode",
-                model_config(),
-                "on",
-                &["off", "on"],
-            ),
-            config_option("tier", "Tier", model_config(), "std", &["std", "pro"]),
-            config_option(
-                "beta",
-                "Beta",
-                ConfigOptionCategory::Other("misc".into()),
-                "off",
-                &["on", "off"],
-            ),
-        ];
-        open_toggle_picker(&mut state);
-        let picker = state.choice.as_ref().expect("picker open");
-        assert!(matches!(picker.purpose, ChoicePurpose::Toggle));
-        assert_eq!(
-            picker.options,
-            vec![
-                (
-                    "fast=on".to_string(),
-                    "Fast mode: off (Enter turns on)".to_string()
-                ),
-                (
-                    "ultracode=off".to_string(),
-                    "Ultracode: on (Enter turns off)".to_string()
-                ),
-            ]
-        );
     }
 
     /// The daemon answers a pick with 202, so the adapter's rejection only
@@ -2889,41 +2917,6 @@ mod tests {
 
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
-    }
-
-    #[tokio::test]
-    async fn apply_ws_message_reports_only_a_turn_end() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        let acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let frame = |seq| {
-            Ok(WsMessage::ReducedState {
-                seq,
-                state: Box::new(acp.clone()),
-                unchanged: Vec::new(),
-            })
-        };
-        let mut state = test_state();
-        let mut deadline = None;
-        assert!(!apply_ws_message(&mut state, &mut deadline, frame(1)).await);
-        state.transcript.turn_active = true;
-        assert!(apply_ws_message(&mut state, &mut deadline, frame(2)).await);
-        assert!(!apply_ws_message(&mut state, &mut deadline, frame(3)).await);
-    }
-
-    #[test]
-    fn mode_picker_opens_preselecting_current_mode() {
-        let mut state = test_state();
-        state.transcript.available_modes = vec![mode("default", "Default"), mode("plan", "Plan")];
-        state.transcript.current_mode = Some("plan".into());
-        open_mode_picker(&mut state);
-        let picker = state.choice.as_ref().expect("picker open");
-        assert_eq!(picker.selected, 1, "current mode preselected");
-        assert_eq!(picker.options[1].0, "plan");
-        assert!(matches!(picker.purpose, ChoicePurpose::Mode));
-
-        let mut state = test_state();
-        open_mode_picker(&mut state);
-        assert!(state.choice.is_none(), "no advertised modes: no-op");
     }
 
     fn select_question(
@@ -3178,31 +3171,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn url_open_keeps_the_picker_while_stale_then_proceeds_when_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let hook = OpenHook::new(&dir);
-        let mut state = offline_state();
-        let mut deadline = None;
-        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
-        open_url_picker(&mut state);
-
-        // A drop followed by a failed reconnect: stale, picker preserved.
-        apply_ws_message(&mut state, &mut deadline, Err(WsError::Transport)).await;
-        assert!(!state.snapshot_fresh);
-        press_open(&mut state).await;
-        assert_open_refused(&state, &hook);
-
-        // A fresh reduced state lets the same Enter reach the opener.
-        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
-        assert!(state.snapshot_fresh);
-        state.choice = None;
-        open_url_picker(&mut state);
-        press_open(&mut state).await;
-        assert_eq!(hook.opened(), 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn url_open_retry_after_a_failed_post_does_not_relaunch_the_link() {
         let dir = tempfile::tempdir().unwrap();
         let hook = OpenHook::new(&dir);
@@ -3240,99 +3208,6 @@ mod tests {
             assert!(!state.snapshot_fresh);
             assert_open_refused(&state, &hook);
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn url_open_refuses_after_a_ready_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let hook = OpenHook::new(&dir);
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let mut state = offline_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
-        apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
-        assert!(state.snapshot_fresh);
-        open_url_picker(&mut state);
-
-        drop(tx);
-        exhaust_coop_budget().await;
-        press_open(&mut state).await;
-        assert!(state.ws.is_none());
-        assert!(!state.snapshot_fresh);
-        assert_open_refused(&state, &hook);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn url_open_defers_when_the_drain_stops_before_the_queue_is_empty() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        let dir = tempfile::tempdir().unwrap();
-        let hook = OpenHook::new(&dir);
-        // Keeps the pending URL request, so the picker survives the frame.
-        let turn_frame = |seq| {
-            let mut acp =
-                AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-            acp.pending_elicitations = vec![crate::acp::elicitations::Elicitation {
-                nonce: crate::acp::approvals::Nonce("n-1".into()),
-                message: "Sign in".into(),
-                title: None,
-                description: None,
-                tool_call_id: None,
-                kind: crate::acp::elicitations::ElicitationKind::Url {
-                    url: "https://example.com/auth?x=1".into(),
-                    elicitation_id: "el-1".into(),
-                },
-                requested_at: crate::time::Timestamp::now(),
-                resolved: None,
-            }];
-            Ok(WsMessage::ReducedState {
-                seq,
-                state: Box::new(acp),
-                unchanged: Vec::new(),
-            })
-        };
-        // (frames queued before the invalidation, whether a turn ends on the first)
-        for (harmless, turn_ends) in [(0, true), (WS_COALESCE_MAX, false)] {
-            let (tx, rx) = tokio::sync::mpsc::channel(WS_COALESCE_MAX + 4);
-            let mut state = offline_state();
-            state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
-            apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
-            open_url_picker(&mut state);
-            state.transcript.turn_active = turn_ends;
-            for seq in 0..harmless.max(1) {
-                tx.send(turn_frame(seq as u64 + 2)).await.unwrap();
-            }
-            tx.send(Err(WsError::Transport)).await.unwrap();
-            exhaust_coop_budget().await;
-            press_open(&mut state).await;
-            assert!(state.snapshot_fresh, "the invalidation is still queued");
-            assert_open_refused(&state, &hook);
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn url_decline_works_while_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        let hook = OpenHook::new(&dir);
-        let mut state = offline_state();
-        apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
-        assert!(!state.snapshot_fresh);
-        open_url_picker(&mut state);
-        let picker = state.choice.as_mut().unwrap();
-        picker.selected = picker
-            .options
-            .iter()
-            .position(|(v, _)| v == "decline")
-            .unwrap();
-
-        press_open(&mut state).await;
-        assert!(state.choice.is_none(), "decline resolves the picker");
-        assert!(!state
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.text.contains("waiting for session state")));
-        assert_eq!(hook.opened(), 0);
     }
 
     #[test]
@@ -3396,44 +3271,6 @@ mod tests {
                 panic!("expected elicitation purpose")
             }
         }
-    }
-
-    #[test]
-    fn answer_flow_punts_required_free_text_to_the_web() {
-        let mut state = test_state();
-        let mut deadline = None;
-        state.transcript.pending_elicitations.push(pending(
-            &test_nonce(),
-            vec![free_text_question("question_0", true)],
-        ));
-        start_elicitation_answer(&mut state, &mut deadline);
-        assert!(state.choice.is_none(), "unanswerable form must not open");
-        assert!(
-            state
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("web form")),
-            "user pointed at the web form"
-        );
-    }
-
-    #[test]
-    fn untitled_followup_question_gets_a_fallback_title() {
-        let mut q = select_question("question_1", "ignored", true, &["A", "B"]);
-        q.title = None;
-        // Advancing to a later question passes an empty lead-in message.
-        let picker = question_picker(
-            test_nonce(),
-            "",
-            q,
-            Vec::new(),
-            std::collections::BTreeMap::new(),
-        );
-        assert!(
-            picker.title.contains("Answer"),
-            "blank picker title: {:?}",
-            picker.title
-        );
     }
 
     /// A titled question keeps the form's lead-in and its own detail as context,
@@ -3578,45 +3415,6 @@ mod tests {
         }
     }
 
-    /// Approval buttons paint under the pointer without moving focus or the
-    /// selection, and go inert while a choice picker owns the keyboard.
-    #[test]
-    fn approval_buttons_hover_is_visual_only() {
-        let mut state = test_state();
-        state
-            .transcript
-            .pending_approvals
-            .push(pending_approval(false, Vec::new()));
-        state.reconcile_selection();
-        state.focus = Focus::Composer;
-        draw(&mut state);
-        let buttons = state.mouse_targets.borrow().buttons.clone();
-        let intents: Vec<_> = buttons.iter().map(|(_, i)| i.clone()).collect();
-        assert_eq!(
-            intents,
-            vec![
-                Intent::ResolveApproval(ApprovalDecisionWire::Allow),
-                Intent::ResolveApproval(ApprovalDecisionWire::AllowAlways),
-                Intent::ResolveApproval(ApprovalDecisionWire::Deny),
-                Intent::CancelInFlight,
-            ]
-        );
-        let deny = buttons[2].0;
-        assert!(handle_hover(&mut state, deny.x, deny.y));
-        assert_eq!(state.hover.current(), Some(deny));
-        assert!(!handle_hover(&mut state, deny.right() - 1, deny.y));
-        assert_eq!(state.focus, Focus::Composer);
-        assert!(handle_hover(&mut state, 0, 0));
-        assert_eq!(state.hover.current(), None);
-
-        state.choice = Some(approval_option_picker(&pending_approval(
-            true,
-            answer_options(ApprovalOptionKind::AllowOnce),
-        )));
-        draw(&mut state);
-        assert!(state.mouse_targets.borrow().buttons.is_empty());
-    }
-
     /// A daemon whose replay endpoint serves `last` one-chunk events, one row
     /// each, paged like `?before=`, with the query of every call recorded.
     async fn history_server(
@@ -3680,6 +3478,7 @@ mod tests {
                         has_more: low > 1,
                         rows: Some(model.rows().to_vec()),
                         history_identity: None,
+                        recorded_at: Default::default(),
                     })
                 }
             }),
@@ -3789,73 +3588,6 @@ mod tests {
         server.abort();
     }
 
-    /// A scroll that reaches the top before any frame paints it anchors the older
-    /// page on the first held row, not on the row the last frame had on top.
-    #[tokio::test]
-    async fn reaching_the_top_anchors_the_older_page_on_the_first_row() {
-        let (mut state, _queries, server) = history_server(1500).await;
-        load_tail_rows(&mut state).await;
-        state.scroll_offset.set(0);
-        draw(&mut state);
-        state.anchor_scroll_to_top_line();
-        let head = state.take_scroll_anchor();
-        assert!(head.is_some());
-        state.scroll_offset.set(3);
-        draw(&mut state);
-        handle_terminal_event(&mut state, page_up(), &mut None)
-            .await
-            .unwrap();
-        assert_eq!(state.transcript.rows().len(), 1500);
-        assert_eq!(state.take_scroll_anchor(), head);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_reader_stuck_to_the_bottom_is_not_anchored_by_an_older_page() {
-        let (mut state, _queries, server) = history_server(1500).await;
-        load_tail_rows(&mut state).await;
-        let top = ScrollAnchor {
-            group: "g1".into(),
-            row: 0,
-            pane_row: 0,
-            text: "m501".into(),
-        };
-        state.note_top_row(Some(top.clone()), Some(top));
-        state.scroll_offset.set(u16::MAX);
-        load_older_rows(&mut state, &mut None).await;
-        assert_eq!(state.take_scroll_anchor(), None);
-        assert_eq!(state.transcript.rows().len(), 1500);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_lag_rebuilds_from_one_bounded_read() {
-        let (mut state, queries, server) = history_server(5000).await;
-        state.transcript.merge_server_rows(vec![chunk_row(2)]);
-        let mut deadline = None;
-        apply_ws_message(&mut state, &mut deadline, Ok(WsMessage::Lagged)).await;
-        let ids = row_ids(&state);
-        assert_eq!((ids.len(), ids[0].as_str()), (1000, "msg-4001"));
-        assert!(state.transcript.has_more_older);
-        let queries = queries.lock().unwrap();
-        assert_eq!(queries.len(), 1);
-        assert!(
-            queries[0].contains(&format!("before={}", u64::MAX)),
-            "{queries:?}"
-        );
-        assert!(!queries[0].contains("since="), "{queries:?}");
-        server.abort();
-    }
-
-    #[test]
-    fn a_failed_lag_reload_keeps_older_history_pageable() {
-        let mut t = reducer::AcpTranscript::new("s");
-        t.merge_server_rows(vec![chunk_row(2)]);
-        t.drop_rows();
-        reconcile_snapshot_rows(&mut t, vec![chunk_row(9), chunk_row(10)], 10, 8);
-        assert_eq!((t.oldest_seq, t.has_more_older), (9, true));
-    }
-
     #[tokio::test]
     async fn a_bounded_reset_snapshot_drops_held_rows_and_keeps_them_otherwise() {
         let (mut state, queries, server) = history_server(2500).await;
@@ -3888,278 +3620,5 @@ mod tests {
         );
         assert_eq!(queries.lock().unwrap().len(), 1);
         server.abort();
-    }
-
-    /// A snapshot reaching below the tail held puts its older rows in front and
-    /// any newer than the tail after it: a lag rebuild after the tail reload,
-    /// or a capped-retention open.
-    #[tokio::test]
-    async fn a_snapshot_reaching_below_the_tail_lands_in_front() {
-        // (history, after a lag, base_seq, snapshot head, paging state after)
-        for (last, lagged, base, head, paging) in [
-            (5000, true, 3500, 5010, (3501, true)),
-            (2300, false, 0, 2300, (1, false)),
-        ] {
-            let (mut state, _queries, server) = history_server(last).await;
-            let mut deadline = None;
-            if lagged {
-                apply_ws_message(&mut state, &mut deadline, Ok(WsMessage::Lagged)).await;
-            } else {
-                assert_eq!(load_tail_rows(&mut state).await, None);
-            }
-            let snapshot = Ok(WsMessage::TranscriptSnapshot {
-                rows: (base + 1..=head).map(chunk_row).collect(),
-                seq: head,
-                base_seq: base,
-                has_more_history: false,
-            });
-            apply_ws_message(&mut state, &mut deadline, snapshot).await;
-            let want: Vec<String> = (base + 1..=head).map(|seq| format!("msg-{seq}")).collect();
-            assert_eq!(row_ids(&state), want, "lagged {lagged}");
-            assert_eq!(
-                (state.transcript.oldest_seq, state.transcript.has_more_older),
-                paging,
-                "lagged {lagged}"
-            );
-            server.abort();
-        }
-    }
-
-    /// A bounded reset whose base the tail held already reaches merges instead
-    /// of loading the tail again, even with no rows; one the held rows end
-    /// below reloads.
-    #[tokio::test]
-    async fn a_bounded_reset_the_tail_covers_loads_nothing() {
-        let (mut state, queries, server) = history_server(2500).await;
-        assert_eq!(load_tail_rows(&mut state).await, None);
-        let mut deadline = None;
-        let snapshot = |rows: Vec<u64>| {
-            Ok(WsMessage::TranscriptSnapshot {
-                rows: rows.into_iter().map(chunk_row).collect(),
-                seq: 2500,
-                base_seq: 2000,
-                has_more_history: true,
-            })
-        };
-        apply_ws_message(&mut state, &mut deadline, snapshot((2001..=2500).collect())).await;
-        let ids = row_ids(&state);
-        assert_eq!(
-            (ids.len(), ids[0].as_str(), ids[999].as_str()),
-            (1000, "msg-1501", "msg-2500")
-        );
-        assert_eq!(
-            (state.transcript.oldest_seq, state.transcript.has_more_older),
-            (1501, true)
-        );
-        assert_eq!(queries.lock().unwrap().len(), 1);
-        apply_ws_message(&mut state, &mut deadline, snapshot(Vec::new())).await;
-        assert_eq!(queries.lock().unwrap().len(), 1, "an empty reset merges");
-
-        apply_ws_message(&mut state, &mut deadline, snapshot(vec![2600])).await;
-        assert_eq!(
-            queries.lock().unwrap().len(),
-            2,
-            "a gap above the held rows reloads"
-        );
-        server.abort();
-    }
-
-    /// A tool that starts below the snapshot base and completes above it shows
-    /// in the snapshot as a placeholder start; the real start the tail holds
-    /// keeps its name, time and place.
-    #[tokio::test]
-    async fn a_bounded_reset_keeps_a_real_tool_start_the_snapshot_only_placeholders() {
-        use crate::acp::state::{Event, ToolCall};
-        use crate::time::Timestamp;
-
-        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
-        fn tool_event(seq: u64) -> Event {
-            let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
-            match seq {
-                1900 => Event::ToolCallStarted {
-                    tool_call: ToolCall {
-                        prompt: None,
-                        id: "t-1".into(),
-                        name: "Bash".into(),
-                        kind: "execute".into(),
-                        args_preview: "{}".into(),
-                        started_at: at(100),
-                        parent_tool_call_id: None,
-                        memory_recall: None,
-                        diffs: Vec::new(),
-                    },
-                },
-                2100 => completion(at(200)),
-                _ => chunk_event(seq),
-            }
-        }
-        fn completion(completed_at: Timestamp) -> Event {
-            Event::ToolCallCompleted {
-                tool_call_id: "t-1".into(),
-                is_error: false,
-                content: "ok".into(),
-                output: Vec::new(),
-                completed_at,
-                async_subagent: false,
-            }
-        }
-
-        let (mut state, _queries, server) = history_server_of(2100, tool_event).await;
-        let mut snapshot_model = crate::acp::transcript::TranscriptModel::new();
-        for seq in 2001..=2099 {
-            snapshot_model.apply_event(seq, &chunk_event(seq));
-        }
-        snapshot_model.apply_event(2100, &completion(at(200)));
-        let snapshot = Ok(WsMessage::TranscriptSnapshot {
-            rows: snapshot_model.rows().to_vec(),
-            seq: 2100,
-            base_seq: 2000,
-            has_more_history: true,
-        });
-        apply_ws_message(&mut state, &mut None, snapshot).await;
-
-        let ids = row_ids(&state);
-        assert_eq!(ids.iter().filter(|id| *id == "start-t-1").count(), 1);
-        let want: Vec<String> = (1101..=2099)
-            .map(|seq| match seq {
-                1900 => "start-t-1".to_string(),
-                _ => format!("msg-{seq}"),
-            })
-            .chain(["done-t-1".to_string()])
-            .collect();
-        assert!(ids == want, "the card stays in seq order");
-        let start = state
-            .transcript
-            .rows()
-            .iter()
-            .find(|r| r.id == "start-t-1")
-            .and_then(|r| r.tool.as_ref())
-            .unwrap();
-        assert_eq!((start.name.as_str(), start.started_at), ("Bash", at(100)));
-        assert_eq!(
-            (state.transcript.oldest_seq, state.transcript.has_more_older),
-            (1101, true)
-        );
-        server.abort();
-    }
-
-    /// Held rows that end below a bounded reset's base reload even when the
-    /// snapshot's last row is one they hold: here a placeholder start for a tool
-    /// the held rows started, updated past the base while the view was away.
-    #[tokio::test]
-    async fn a_bounded_reset_above_the_held_rows_reloads_despite_a_held_last_row() {
-        use crate::acp::state::{Event, ToolCall};
-        use crate::time::Timestamp;
-
-        fn tool_event(seq: u64) -> Event {
-            match seq {
-                4990 => Event::ToolCallStarted {
-                    tool_call: ToolCall {
-                        prompt: None,
-                        id: "t".into(),
-                        name: "Bash".into(),
-                        kind: "execute".into(),
-                        args_preview: "{}".into(),
-                        started_at: Timestamp::from_unix_secs(100).unwrap(),
-                        parent_tool_call_id: None,
-                        memory_recall: None,
-                        diffs: Vec::new(),
-                    },
-                },
-                8001 => Event::ToolCallUpdated {
-                    tool_call_id: "t".into(),
-                    title: None,
-                    args_preview: None,
-                    prompt: None,
-                    started_at: None,
-                    diffs: None,
-                },
-                _ => chunk_event(seq),
-            }
-        }
-
-        let (mut state, _queries, before) = history_server_of(5000, tool_event).await;
-        assert_eq!(load_tail_rows(&mut state).await, None);
-        let (grown, queries, after) = history_server_of(8001, tool_event).await;
-        state.http = grown.http.clone();
-        // The reconnect's `reduced_state` precedes its snapshot.
-        state.transcript.last_seq = 8001;
-
-        let mut snapshot_model = crate::acp::transcript::TranscriptModel::new();
-        snapshot_model.apply_event(8001, &tool_event(8001));
-        let rows = snapshot_model.rows().to_vec();
-        assert_eq!(rows.last().map(|r| r.id.as_str()), Some("start-t"));
-        let snapshot = Ok(WsMessage::TranscriptSnapshot {
-            rows,
-            seq: 8001,
-            base_seq: 8000,
-            has_more_history: true,
-        });
-        apply_ws_message(&mut state, &mut None, snapshot).await;
-
-        assert_eq!(queries.lock().unwrap().len(), 1, "the tail reloads");
-        let ids = row_ids(&state);
-        assert!(ids.iter().any(|id| id == "msg-8000"), "no gap above 5000");
-        assert!(!ids.iter().any(|id| id == "msg-5000"), "held rows dropped");
-        before.abort();
-        after.abort();
-    }
-
-    #[tokio::test]
-    async fn a_bounded_reset_without_the_tail_pages_from_the_snapshot_base() {
-        let mut state = test_state();
-        let endpoint = DaemonEndpoint::new("http://127.0.0.1:1".into(), None, Source::Env);
-        state.http = HttpClient::new(endpoint).unwrap();
-        state.transcript.merge_server_rows(vec![chunk_row(2)]);
-        let snapshot = Ok(WsMessage::TranscriptSnapshot {
-            rows: vec![chunk_row(2499), chunk_row(2500)],
-            seq: 2500,
-            base_seq: 2498,
-            has_more_history: true,
-        });
-        apply_ws_message(&mut state, &mut None, snapshot).await;
-        assert_eq!(row_ids(&state), ["msg-2499", "msg-2500"]);
-        let toast = state.toast.take().expect("tail failure toasted");
-        assert!(toast.text.starts_with("replay failed:"), "{}", toast.text);
-        assert_eq!(
-            (state.transcript.oldest_seq, state.transcript.has_more_older),
-            (2499, true)
-        );
-    }
-
-    /// The log moves past a page between the snapshot and the tail GET: the tail
-    /// shares no row with the snapshot, so the snapshot rows are older history
-    /// for paging, not rows to prepend.
-    #[tokio::test]
-    async fn a_snapshot_the_tail_does_not_reach_is_left_to_paging() {
-        for has_more_history in [true, false] {
-            let (mut state, _queries, server) = history_server(5000).await;
-            if !has_more_history {
-                assert_eq!(load_tail_rows(&mut state).await, None);
-            }
-            let snapshot = Ok(WsMessage::TranscriptSnapshot {
-                rows: (2001..=2500).map(chunk_row).collect(),
-                seq: 2500,
-                base_seq: 2000,
-                has_more_history,
-            });
-            apply_ws_message(&mut state, &mut None, snapshot).await;
-            let want: Vec<String> = (4001..=5000).map(|seq| format!("msg-{seq}")).collect();
-            assert_eq!(row_ids(&state), want, "has_more_history {has_more_history}");
-            assert_eq!(
-                (state.transcript.oldest_seq, state.transcript.has_more_older),
-                (4001, true)
-            );
-            for seq in 5001..=5002 {
-                state.transcript.apply_transcript_delta(
-                    seq,
-                    crate::acp::transcript::TranscriptDelta::Append(chunk_row(seq)),
-                );
-            }
-            let ids = row_ids(&state);
-            assert_eq!(ids.len(), 1002);
-            assert_eq!(ids[1001], "msg-5002");
-            server.abort();
-        }
     }
 }

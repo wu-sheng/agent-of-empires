@@ -2,16 +2,19 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
-import { pageForTabId, tabOf } from "../components/settings/settingsRoutes";
+import { fieldShownOn, pageForTabId, pluginIdOf, settingsPage, tabOf } from "../components/settings/settingsRoutes";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
   open: boolean;
   readOnly: boolean;
-  onOpenSettingsTab: (tab: string) => void;
+  /** The Daemon's OS from `/api/about`: fields in a section it doesn't apply to are left out. */
+  daemonPlatform?: string;
+  /** `field` is the setting to scroll to, as `section.field`. */
+  onOpenSettingsTab: (tab: string, field?: string) => void;
 }
 
-export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args): CommandAction[] {
+export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSettingsTab }: Args): CommandAction[] {
   const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [defaultProfile, setDefaultProfile] = useState("default");
@@ -43,7 +46,7 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
   return useMemo(() => {
     const actions: CommandAction[] = [];
     for (const f of schema) {
-      if (f.web_write.policy === "local_only") continue;
+      if (f.web_write.policy === "local_only" || !fieldShownOn(f, daemonPlatform)) continue;
       // Bespoke pages (diff, skills, telemetry) are not in the search index but the palette still opens them.
       const tab = tabOf(f) ?? pageForTabId(f.section, false);
 
@@ -94,12 +97,14 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
       actions.push({
         id,
         title: f.label,
-        subtitle: `Opens settings · ${f.category}`,
+        subtitle: `Opens settings · ${settingsPage(tab).label}`,
         group: "Settings",
         keywords,
-        perform: () => onOpenSettingsTab(tab),
+        // A plugin's settings are on a page of their own, which the field names.
+        perform: () =>
+          pluginIdOf(f.section) ? onOpenSettingsTab(tab, `${f.section}.${f.field}`) : onOpenSettingsTab(tab),
       });
     }
     return actions;
-  }, [schema, values, defaultProfile, readOnly, onOpenSettingsTab, loadedRequest, request]);
+  }, [schema, values, defaultProfile, readOnly, daemonPlatform, onOpenSettingsTab, loadedRequest, request]);
 }

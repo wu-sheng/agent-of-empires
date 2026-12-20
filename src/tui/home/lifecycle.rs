@@ -11,12 +11,12 @@ impl HomeView {
         let Some(mut view) = self.structured_preview.take() else {
             return false;
         };
-        let held = view.take_held_text();
-        if !held.trim().is_empty() {
+        let held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
             self.pending_paste_for_structured_view
                 .entry(view.session_id().to_owned())
                 .or_default()
-                .push_str(&held);
+                .push_draft(held);
         }
         true
     }
@@ -124,6 +124,7 @@ impl HomeView {
             sort_order,
             group_by,
             row_tag_mode: resolved.session.row_tag,
+            one_letter_profile_tags: false,
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,
@@ -134,7 +135,6 @@ impl HomeView {
                 != crate::session::config::TmuxSettingMode::Disabled,
             hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks::default(),
             vt_live_enabled: resolved.tmux.vt_live,
-            profile_default_attach_mode: resolved.session.default_attach_mode,
             project_group_collapsed: user_config
                 .as_ref()
                 .map(|c| {
@@ -168,6 +168,10 @@ impl HomeView {
             pending_repo_trust_recovery: None,
             hooks_install_dialog: None,
             pending_hooks_install_data: None,
+            extension_install_dialog: None,
+            pending_extension_install_data: None,
+            pending_extension_offer: None,
+            pending_extension_decision: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
             welcome_dialog: None,
@@ -204,6 +208,8 @@ impl HomeView {
             update_confirm_dialog: None,
             telemetry_ask: false,
             telemetry_ask_targets: Vec::new(),
+            setting_notices: Vec::new(),
+            setting_notice_dismiss: None,
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
@@ -274,6 +280,7 @@ impl HomeView {
             bundled_ready: false,
             detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),
@@ -292,6 +299,7 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),
@@ -324,6 +332,7 @@ impl HomeView {
             list_inner_area: Rect::default(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
+            hover_preview: Default::default(),
             last_click: None,
             last_preview_click: None,
             unread_dwell: None,
@@ -390,6 +399,10 @@ impl HomeView {
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
                 .unwrap_or(true),
+            hidden_section_collapsed: user_config
+                .as_ref()
+                .and_then(|c| c.app_state.hidden_section_collapsed)
+                .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,
             prompt_failures_announced: std::collections::HashSet::new(),
@@ -401,7 +414,10 @@ impl HomeView {
             suggestions_feed: crate::tui::suggestions::SuggestionsFeed::new(),
             hide_stopped_in_groups: false,
             needs_you_only: false,
+            sessions_filter: Default::default(),
+            session_filter_dialog: None,
             needs_you_kept: None,
+            sessions_filter_kept: None,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),

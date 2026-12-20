@@ -158,14 +158,116 @@ Invariants worth knowing before touching this code:
 - **Callback parity and replay accounting.** Session-scoped filesystem, terminal, and permission callbacks wait for that announcement with either named or positional parameters, while request-scoped elicitation stays independent of session authority. Pending replay charges each original control frame, its four-byte prefix included, against the runner's 4096-frame / 128 MiB budget; typed re-serialization can expand native JSON and is not a substitute.
 - **Mid-turn reattach.** `ResumeSession` adopts the runner's committed session identity and never sends ACP `session/new` or `session/load`. A new local prompt supersedes adoption, and only the matching canonical request id may resolve it. After a daemon restart, a 30-second resume-idle watchdog is the fallback; a same-runner recovery (below) does not arm it, because the reattached runner still reports the turn's real completion. Cancel on an adopted turn follows the normal 10-second escalation: if the turn has not ended by then, it stops as `agent_unresponsive` and the drain kills the runner.
 - **Control-channel recovery.** When a live runner closes only its control channel, the drain dials the same runner under the same lease instead of replacing it, so the agent and its turn survive. Recovery requires the registry record to still belong to the captured runner identity and be live; Native Prime runners, explicit stops and connections that ended with `agent_unresponsive`, `prompt_orphaned` or `user_forced` keep the existing replacement or stop path. Starting a recovery records one restart in the shared respawn window (3 per 60 seconds) and is refused when the window is full, so a channel that keeps closing ends in the ordinary park. Each recovery makes at most 3 attempts, each bounded by a 3-second resume deadline, with the respawn backoff between them. A confirmed resume publishes its whole replay without the attempt deadline cutting it off, and a refused resume consumes an attempt. When recovery is refused or exhausted, the session publishes the original loss: `Stopped { reason: "runner_control_lost" }` if a turn was in flight, then an `AgentStartupError`.
-- **Subagent sessions.** A profile with `supports_subagents` declares the ACP subagents capability, so each subagent is a child session on the same connection. `SessionIngress` admits a child only after a `subagent_update` on an admitted session names it, and answers its permission and elicitation requests but refuses its fs and terminal requests, which assume the root session's workspace. Child traffic takes `handle_child_notification`, never the root's dedup or compaction path; validated child traffic counts as watchdog liveness, and a running child holds the turn until it has been silent for the 30-minute off-protocol floor. The adapter hides the Agent/Task call, so aoe synthesizes the card from the parent-to-child delegation `session_message` (its message id is the card id and the child's `parent_tool_call_id`); the child's reply or hand-back `session_message` completes it, while a background child has none and its card follows the roster state. Only child tool calls and its model reach the transcript, and the tool calls nest under that card via `parent_tool_call_id`. `SubagentUpdated` carries a full merged snapshot, so replay is last-write-wins except `runs`, which the reducer folds (each idle to active transition adds one) so a late client still knows the child ran again, and its state replaces the transcript tailer's heuristics for that agent. Stop sends `session/cancel` with the child id over `POST /api/sessions/{id}/acp/subagents/{child_id}/cancel`, or `ControlBody::CancelSession` through a runner (control protocol 4), and only for a child that announced `capabilities.cancel`. A child's own delegations (grandchildren) are not rendered: their `session_message`s are dropped. A conversation reset is refused while a child runs, since it would drop the child routes. Restoring children after `session/load` is not implemented, so an async agent left open by a restart is still resolved by the resumed tailer below.
-- **Background sub-agents across a restart.** The async-Task tailer (see [Stuck-turn watchdogs](#stuck-turn-watchdogs)) is per connection, so a `BackgroundAgentLaunched` can be left with no completion when its worker dies. The next owner reconciles that: `attach` re-tails every unresolved launch that still carries a transcript path, since the runner it adopted is provably alive; `spawn`, the drain task's respawn, and every terminal drain arm detach unconditionally. `output_file` is persisted for that resume and stripped from every client-facing frame.
+- **Subagent sessions.** A profile with `supports_subagents` declares the ACP subagents capability, so each subagent is a child session on the same connection. `SessionIngress` admits a child only after a `subagent_update` on an admitted session names it, and answers its permission and elicitation requests but refuses its fs and terminal requests, which assume the root session's workspace. Child traffic takes `handle_child_notification`, never the root's dedup or compaction path; validated child traffic counts as watchdog liveness, and a running child holds the turn until it has been silent for the 30-minute off-protocol floor. The adapter hides the Agent/Task call, so aoe synthesizes the card from the parent-to-child delegation `session_message` (its message id is the card id and the child's `parent_tool_call_id`); the child's reply or hand-back `session_message` completes it, while a background child has none and its card follows the roster state. Only child tool calls and its model reach the transcript, and the tool calls nest under that card via `parent_tool_call_id`. `SubagentUpdated` carries a full merged snapshot, so replay is last-write-wins except `runs`, which the reducer folds (each idle to active transition adds one) so a late client still knows the child ran again, and its state replaces the transcript tailer's heuristics for that agent. Stop sends `session/cancel` with the child id over `POST /api/sessions/{id}/acp/subagents/{child_id}/cancel`, or `ControlBody::CancelSession` through a runner (control protocol 4), and only for a child that announced `capabilities.cancel`. A child's own delegations (grandchildren) are not rendered: their `session_message`s are dropped. A conversation reset is refused while a child runs, since it would drop the child routes. A `session/load` replays each child's announcement and end, then re-sends its state. A child the log already holds keeps its logged row; one it lacks is added once, as idle (a replayed running state becomes cancelled, and nothing can cancel it). Child history stays out of the log. A subagents profile resumes no transcript tailer, and a fork carries no children, because the adapter's `session/fork` copies the transcript without subagent history. `SessionResponse.subagents` lists the newest five working children (id, title, state) for the session list, and `subagents_total` counts them.
+- **Background sub-agents across a restart.** The async-Task tailer (see [Stuck-turn watchdogs](#stuck-turn-watchdogs)) is per connection, so a `BackgroundAgentLaunched` can be left with no completion when its worker dies. The next owner reconciles that: `attach` re-tails every unresolved launch that still carries a transcript path, since the runner it adopted is provably alive (a subagents profile re-tails none and detaches them all); `spawn`, the drain task's respawn, and every terminal drain arm detach unconditionally. `output_file` is persisted for that resume and stripped from every client-facing frame.
+
+## Error evidence and failed operations
+
+Runtime evidence and operation failure are independent. A terminal Error banner,
+retry exhaustion or tool failure does not establish process exit, lost history or
+permission to retry. A live pane is evidence about that pane process, not agent
+readiness. A dead pane records exit with an unknown exit code when none was
+observed; neither zero nor nonzero exit establishes a crash cause.
+
+Malformed JSON retains the SDK's existing parse-error response behavior. That
+response alone does not prove closure; real transport closure remains fatal.
+
+| Producer | Evidence and consumer behavior |
+| --- | --- |
+| Terminal detector | The winning current rule owns the diagnostic. Terminal text remains heuristic; pane metadata supplies independent liveness. Ongoing retry and newer activity retain their existing Status rules. |
+| Ordinary local prompt rejection | Emits `PromptRuntimeError`, returns the rejected input in `PromptRejected`, then emits one `Stopped("prompt_rejected")`. SDK provenance and error code do not establish provider origin. The next explicit request can use the same connection and conversation. |
+| Ordinary adopted runner failure | Emits `PromptRuntimeError` and one `Stopped("prompt_failed")` before a new local turn. Aborted completion is not success. |
+| ACP transport or control closure | Remains a connection failure, including idle EOF and closure after a request error. It is not relabelled as a provider response or automatically retryable evidence. |
+| Rate limit / rejected stored session | Retains its existing distinct parking or `SessionContextReset` path. Error ingestion does not authorize a fresh conversation. |
+| State, Status and clients | Failed completion closes the turn and projects Error independently of the running worker. Transcript, usage and pending approvals/elicitations survive. No implicit prompt replay occurs. |
+
+An already-queued explicit follow-up may run after `prompt_failed`; it is not a
+redelivery of the failed request. A failed runtime or context reset still blocks
+that drain. The folded terminal phase owns this distinction, not optional error
+metadata. A late cancel cannot replace an already-published failed terminal.
+Retained permission and elicitation callbacks run in the SDK connection's task
+scope. An ordinary prompt error does not cancel them; a real connection close
+does. Request, resolution and synthetic tool-card events alone do not reopen the
+failed main operation or strand an explicit queued follow-up.
+Admitted requests and notifications share the identity fence for their effects.
+A pending human response therefore does not block native progress, a later
+prompt error, or EOF dispatch. Identity begin and commit/replay take exclusive
+access; candidate requests wait for commit without holding shared access.
+A context reset refused while a callback is pending leaves the conversation and
+unanswered cards intact. Answer the card and submit `/clear` again.
+
+The existing terminal claim records the failed outcome of its owned main turn.
+Ambiguous later output, thinking or accounting cannot mint a second main-turn
+terminal for that failed owner. Native content and tool/background bookkeeping
+still flow, and background work keeps its own records. The main failure can
+therefore remain Error while background work continues. An explicit next prompt
+(including Remote Control input that is not an echo), successful reset or new
+runtime ownership releases the fence. This is not permission to retry,
+replace a provider, or create a conversation. Rate-limit parking for owned
+outcomes is unchanged. Error and Idle alone never authorize effects.
+
+Optional `PromptRuntimeError.evidence` carries source, operation, independently
+observed runtime facts, blocking scope, reported code, ingestion time and the
+publishing worker epoch. Unknown origin or recoverability stays unknown.
+Terminal observations use the separate instance lifecycle-generation namespace.
+Publication rejects superseded workers before allocating a sequence, persisting
+or folding. Snapshot metadata is a diagnostic hint, never effect authority.
+The exact original drain may still publish its tagged tail while its current
+lease retains retirement custody, including a late native session ID needed for
+Keep handoff. This does not authorize an absent uncaptured publisher, a replaced
+lease, or publication after the retained join slot is quiesced. Retirement-only
+publication does not mutate an absent worker or replacement configuration.
+Adopted completions claim their captured turn before waiting for event capacity.
+Their enqueue and the resume-idle fallback recheck that turn under the same short
+publication exclusion used by local activation. No synchronous guard crosses an
+await. SDK EOF fails pending requests first. Its close callback then waits for a
+local prompt or an adopted completion already delivered to its owner to publish
+its terminal. Adoption alone does not trigger the wait. Early abandonment still
+cancels the local prompt's SDK request.
+An adopted completion uses the existing private SDK completion-marker lane.
+Its self-contained payload holds only the bounded classified diagnostic and
+captured turn, not arbitrary ACP data or another local outcome's waiter.
+Publication waits until initial identity commit has applied its buffered replay.
+Initialize and Resume replies bypass that SDK pipe through the existing control
+handshake channel, so a cached completion before Initialize cannot block the
+handshake. Native notifications cannot mint these daemon completion payloads.
+Control EOF drops a pending local waiter, but does not supersede an adopted
+completion marker already ordered into the SDK pipe. That marker still checks
+explicit local supersession and its captured terminal epoch before publishing
+the diagnostic and failed terminal ahead of fatal transport handling.
+
+Old events with missing or null evidence replay as unknown. The SDK message is
+the primary public diagnostic. Only a direct string `data.details` may add a
+labelled human-diagnostic supplement; other fields, nested values and non-string
+details stay private. Both texts are scrubbed for known secret patterns and the
+combined diagnostic, label and truncation marker are capped at 2048 UTF-8 bytes.
+This allowlist is a human-diagnostic convention, not a guarantee that a string is
+safe: the scrubber does not detect arbitrary secrets. The supplement grants no
+origin, liveness or retry authority. Remaining causes stay in private tracing.
+Instance `last_error` and its typed metadata are runtime-only (`serde(skip)`), not
+a durable audit trail. No registry migration is required.
+Terminal evidence also travels through the existing session projection and
+runtime/HTTP response to TUI and web clients. Those optional response fields do
+not turn runtime observations into stored registry data or retry authority.
+Web request failures use a separate transient interaction error, with an optional
+card kind and nonce. That error temporarily takes banner precedence without
+overwriting the canonical operation diagnostic. A matching successful resolution
+or dismissal clears the transient error and reveals the retained diagnostic,
+including legacy errors without metadata. Reattach and optimistic submission do
+not retire the diagnostic; an accepted next prompt, explicit dismissal, or
+successful intentional clear/switch does. Transient request errors are not
+persisted in the browser cache.
+Approval and elicitation resolution hooks reject failed HTTP and network
+submissions so their cards restore controls for retry of the same nonce.
+HTTP failures retain HTTP diagnostics, not a network-error label. Retrying a
+destructive approval still requires a fresh complete hold.
+
 
 ## Terminal handoff
 
 Terminal handoff persists intent before retiring the original runner. Recovery retains the intent through proven retirement, the exact Terminal commit, required terminal launch and projection cleanup. Cancellation or a committed write awaiting adoption leaves recoverable debt. Recovery selects the matching intent and original authority; reservation age never permits another driver to steal it. If the matching intent’s generation differs from the Session’s current lifecycle generation, recovery ends the handoff and drops the stale intent. An archived or trashed Session refuses the Terminal launch for good, so a handoff owing that launch ends too. One already at the launch stage ends at a check before it claims anything, so it never claims a launch reservation: a claim bumps the lifecycle generation, and a retry loop must never do that. An earlier-stage handoff on such a Session may claim a launch reservation before its launch is refused with `StartBlocked`, and then ends in the same pass by releasing the reservation it holds. An ending drops the intent, so the projection cleanup that follows a launch is not run for it. When no other lifecycle reservation owns the status, recovery sets the error and, on a best-effort basis, publishes the reason as the Session's `last_error`. That reason is runtime-only: it is lost on restart and is not published if canonical adoption fails after the commit, so not every `Error` row has one. A failure to acquire the handoff driver is logged without recording a failure, so it has no backoff and recovery tries again on the next pass. Any other recovery failure keeps the intent and retries with a backoff that starts after five consecutive failures and caps at five minutes.
 
-A CLI-resumable handoff preserves the final native conversation and its exact execution/store binding, including newer identity from that recorded execution. Missing custody remains pending rather than launching a fresh conversation. Restore the original native store or explicitly bind a verified target with `aoe session set-session-id SESSION ID --store /absolute/store`. Explicitly clearing the ID with `aoe session set-session-id SESSION ""` authorizes a fresh terminal conversation. Target changes require completed original retirement, no active launch and no live pane; they retain handoff identity and invalidate older generation results. A marker-proven owned dead pane may remain for the ordinary start path to remove. A live, unowned or mismatched pane is retained. Retry disable to adopt an already-live matching pane without another launch.
+A CLI-resumable handoff preserves the final native conversation and its exact execution/store binding, including newer identity from that recorded execution. Missing custody remains pending rather than launching a fresh conversation. Restore the original native store or explicitly bind a verified target with `aoe session set-session-id SESSION ID --store /absolute/store`. Explicitly clearing the ID with `aoe session set-session-id SESSION ""` authorizes a fresh terminal conversation. Target changes require completed original retirement, no active launch and proof that the captured target cannot still execute; they retain handoff identity and invalidate older generation results. The physical census includes renamed sessions and nonzero pane indexes on the captured server. Names, launch markers and a missing receipt alone never prove absence. A receipted dead pane may remain for the ordinary start path to remove. A live, unowned or mismatched pane is retained. Unknown scoped Native ownership also retains debt; an Unscoped observation does not attest arbitrary detached Native processes. See [session resume](../../guides/session-resume.md) for operator prerequisites and recovery limits. Retry disable to adopt an already-live matching pane without another launch.
 
 
 The ACP load-session capability belongs to structured runtime state: same-view reloads retain it, while terminal handoff and a later enable clear it rather than resurrecting the previous adapter observation.
@@ -241,7 +343,7 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
 - **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame covers the whole session even with a `since` cursor, because clients adopt it verbatim; it starts from the stored control checkpoint, not from seq 0.
-- **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
+- **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side. A row's `at` is when its event was recorded in the log, so a rebuilt row keeps its original time; tool rows keep their payload's start and end times. Rows replayed by an import or a fork are marked `imported`: their `at` is the load time, so clients show no send time. Raw `frames` replies with `view=retained` carry the same times in `recorded_at`, keyed by seq; other raw replies leave it empty.
 
 With a `since` cursor, prefix events advance the projection watermark
 without recreating historical rows. Tool lifecycle, latest output and turn
@@ -286,6 +388,26 @@ Raw event frames still stream for what the daemon does not model (worker lifecyc
 
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
+`PATCH /api/sessions/{id}/queue` requires a JSON body such as `{"remove_ids":["prompt-id"]}`.
+Send the IDs selected at the time of Clear, including pending messages.
+The Daemon rejects the entire request with `422` if the list contains
+an empty ID or more than 200 entries, counting duplicates. An empty list
+is a no-op. Missing or malformed scopes return a client error.
+A `204` confirms that the Daemon removed matching rows and saved cancellation
+receipts for selected IDs, including those still in transit from another tab.
+Duplicate IDs have no additional effect. Attachment cleanup is best-effort.
+
+A late enqueue cannot restore a cancelled ID even after a restart.
+Single DELETE also cancels an enqueue that has not arrived yet and still
+returns `404`. Both operations preserve existing delivery outcomes.
+See [prompt retries](../../api.md#retrying-a-structured-view-prompt) for replay responses.
+
+A failed write with a completed rollback returns `500` with
+`AoE-Error-Code: queue_clear_not_saved`. A `503` with
+`AoE-Error-Code: outcome_unconfirmed` means the write may have succeeded.
+Always retry with the original IDs. A `405` indicates an older Daemon.
+Never fall back to bulk `DELETE`, which ignores the selection on older Daemons.
+
 ## Retained history consistency
 
 Retained page identity combines the event-store incarnation with the session
@@ -317,7 +439,7 @@ cursor includes the maximum stored signed sequence rather than dropping it.
 
 Transcripts persist in a SQLite event log. The web client mirrors each session's reduced state into `localStorage` (`aoe:acp-state:v1:<sessionId>`, 7-day expiry, full replay past the origin quota) so a reload hydrates instantly and fetches only the seq delta.
 
-Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. `clearAcpCache` removes all three key families (per session on session delete, and globally on logout).
+Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. A pending Clear stores its selected draft IDs separately under `aoe:acp-queue-clear:v1:<sessionId>:<attemptId>` to prevent replay across reloads. A refusal releases that attempt. Other open tabs retry messages they skipped once no pause or terminal mark blocks them. `clearAcpCache` removes these key families, the Not sent and Not confirmed rows under `aoe:acp-unsent:v1:<sessionId>:<rowId>`, and the scroll position under `aoe:acp-scroll:v1:<sessionId>`: per session on session delete, globally on logout, and on dashboard load for each Session the orphan sweep finds gone from the session list (`sweepOrphanAcpState`). The sweep only considers Sessions this browser held state for before the first session list was requested (`recordStoredSessions`, called before the dashboard renders), since another tab may have created one after the list was read, and it leaves a Session this page holds in memory.
 
 Native ACP HTTP history decodes each existing JSON replay page incrementally, with a fixed-size read buffer and no copy of the entire encoded body. Replay pages and individual events or rows may exceed 16 MiB; the generic daemon response decoder remains size-bounded. The native history decoder retains the 15-second body-read deadline, requires a complete valid document through EOF, and cancels a pending body read if its caller is dropped. Count-based paging and raw/rows cursor metadata are unchanged. This does not change the pre-existing WebSocket message limits.
 
@@ -337,7 +459,7 @@ reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
 
-`aoe-agent` ships as sources inside `aoe`, is installed into the data dir on demand (a digest over its lockfile and sources decides whether the installed copy is current), and persists each native conversation in `${AOE_ARTIFACT_DIR}/aoe-agent-<native-session-id>.jsonl`. Only completed user/assistant text is persisted, not tool calls. A load of a missing or unreadable transcript fails explicitly rather than reporting an empty successful resume, which the view surfaces as a context reset; without an artifact directory, sessions are ephemeral and load is unavailable.
+`aoe-agent` ships as sources inside `aoe`, is installed into the data dir on demand (a digest over its lockfile and sources decides whether the installed copy is current), and persists each native conversation in `${AOE_ARTIFACT_DIR}/aoe-agent-<native-session-id>.jsonl`. Each turn's user prompt and the assistant and tool messages it produced (including a turn that ends in an error) are persisted, so a resume keeps the session context. A load of a missing or unreadable transcript fails explicitly rather than reporting an empty successful resume, which the view surfaces as a context reset; without an artifact directory, sessions are ephemeral and load is unavailable.
 
 ## Permission modes and model channels
 
@@ -361,7 +483,7 @@ Three layers recover a turn that stops progressing:
 2. **Force end turn (client).** No streaming chunk for 30s with no tool in flight surfaces a button that publishes a synthetic `Stopped` plus a best-effort cancel. With a tool in flight, or during a latched compaction phase, it stays hidden so it cannot discard real progress.
 3. **Silent-orphan watchdog (daemon).** The adapter finished streaming but never sent the `PromptResponse` that closes `session/prompt`. It fires only when no tool call is in flight, at least one progress notification has arrived, and none has arrived for `silent_orphan_grace_secs` (120, dropping to a fixed 20s once a cost-populated `UsageUpdate` lands). A turn that already emitted its cost-populated usage with no off-protocol work pending ends cleanly; otherwise the daemon cancels, waits 10s, SIGTERMs, and respawns.
 
-**Off-protocol work** suppresses the watchdog, because some agent features go quiet with no ACP signal. An async `Agent` tool is tracked precisely (a tailer follows the sub-agent's transcript and an in-flight set keeps the watchdog from firing). `/compact` is detected from the ACP `compaction_update` the client advertises `session.compaction` for, or from text markers for agents without it, and its start latches a 30-minute grace floor so a large compaction is never cut short; the same signals publish `ConversationCompactionStarted` / `ConversationCompacted` so both clients know the phase, followed by `ConversationCompactionSummary` when the agent reports the summary it retained. A backgrounded `Bash` latches the floor until a cost-populated usage update arrives. Separately, a backgrounded `Bash` is tracked as a task: its start (`BackgroundTaskStarted`) comes from the tool result's `toolResponse.backgroundTaskId`, and its end (`BackgroundTaskFinished`) from the `<task-notification>` Claude Code writes to the session transcript (`task_transcript.rs`), which a tailer follows through the shared file watcher (a 30s re-read covers a dropped kernel event, and a 500ms poll takes over when no watcher is available). The adapter's own `async_task_*` updates are not used: declaring the AIR extension that unlocks them makes the adapter strip the output of every Read that names a path. Tasks are tracked for host sessions only; a sandboxed session's transcript is in the container. An open task keeps the session `Running` and the busy signal lit like a background sub-agent. A reattached worker's open tasks resume tailing from the start of the transcript, and teardown or a worker replacement finishes any left open. A `ScheduleWakeup` suppresses recovery until `wakeup_at` plus the floor, on a monotonic deadline that multiple wakeups extend. An agent-initiated turn that streamed output but reported no cost-bearing end and scheduled no wake is a stalled stream rather than a parked monitor, and recovers on its own 120s grace.
+**Off-protocol work** suppresses the watchdog, because some agent features go quiet with no ACP signal. An async `Agent` tool is tracked precisely (a tailer follows the sub-agent's transcript and an in-flight set keeps the watchdog from firing). `/compact` is detected from the ACP `compaction_update` the client advertises `session.compaction` for, or from text markers for agents without it, and its start latches a 30-minute grace floor so a large compaction is never cut short; the same signals publish `ConversationCompactionStarted` / `ConversationCompacted` so both clients know the phase, followed by `ConversationCompactionSummary` when the agent reports the summary it retained. A backgrounded `Bash` latches the floor until a cost-populated usage update arrives. Separately, a backgrounded `Bash` is tracked as a task: its start (`BackgroundTaskStarted`) comes from the tool result's `toolResponse.backgroundTaskId`, and its end (`BackgroundTaskFinished`) from the `<task-notification>` Claude Code writes to the session transcript (`task_transcript.rs`), which a tailer follows through the shared file watcher (a 30s re-read covers a dropped kernel event, and a 500ms poll takes over when no watcher is available). The adapter's own `async_task_*` updates are not used: declaring the AIR extension that unlocks them makes the adapter strip the output of every Read that names a path. Tasks are tracked for host sessions only; a sandboxed session's transcript is in the container. A task that can't be followed, a `persistent` `Monitor` and a `_meta.aoe` `monitor` outside a tool call have no known end, so they keep an idle worker until the session has been quiet for 24 hours. Such a task gets a `BackgroundTaskFinished` with no `status`, and a later `TaskStop` ends its wait. An open task keeps the session `Running` and the busy signal lit like a background sub-agent. A reattached worker's open tasks resume tailing from the start of the transcript, and teardown or a worker replacement finishes any left open. A `ScheduleWakeup` suppresses recovery until `wakeup_at` plus the floor, on a monotonic deadline that multiple wakeups extend. An agent-initiated turn that streamed output but reported no cost-bearing end and scheduled no wake is a stalled stream rather than a parked monitor, and recovers on its own 120s grace.
 
 Task monitoring uses the host Claude store captured for the launch or attachment.
 Transcript completion matches task ID and captured tool-use ID in the machine header, never quoted summary or result text.
@@ -379,7 +501,9 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
 
-A respawn reuses the stored launch, which can't rebuild a sandbox container. During the respawn backoff the drain asks the runtime whether the container exists; when the runtime says it is gone, the session parks at once with `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. A runtime error, or no answer within the backoff, lets the respawn go ahead.
+A respawn reuses the stored launch, which can't rebuild a sandbox container. When a sandboxed worker's stream closes, the drain asks the runtime whether the container exists, and the reaper asks too for a worker whose record is gone. `docker rm -f` ends the agent before the container disappears, so both keep asking for up to 500ms, wait up to 3s in all for an answer Docker is holding, and count a container being removed as gone, whether or not the record still exists. A stop or restart asked for skips the question, or voids the answer when it lands during the wait. When the container is gone, the Daemon publishes `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. In the drain, a container that still exists, a runtime error or no answer leaves the ordinary respawn rules in effect, so a worker whose record is gone still counts as stopped; the reaper tears the worker down either way.
+
+The session then waits while that error is its newest startup error and no `AcpSessionAssigned` follows it, unless its container exists again: before holding a session, the Daemon asks the runtime once, for up to 500ms, and a missing container, a runtime error or no answer keeps it waiting. The reconciler skips it, so queued messages stay queued and a Daemon restart doesn't start it. A user's prompt is queued, and a plugin message is refused with `container_missing`. An explicit start (`POST start`, Retry, `aoe acp restart`) or Recreate container ends the wait.
 
 ## Restart
 
@@ -404,7 +528,7 @@ Claude-family provider changes restart the worker, preserve conversation and rea
 
 ## Agent profiles
 
-A profile holds capability gates, the card-classifier alias map, MCP prefixes, special-title patterns, the memory path regex and the free-text options (`free_text_options`). `resolve_for` in `src/acp/agent_profiles.rs` takes it from the `[agent_integrations.profile]` declaration of the plugin that wins the tool (see Agent profile in `docs/plugin-api.md`; only a reserved-namespace plugin such as `aoe.claude` can supply the profile of a replaceable bundled fallback key (`claude`, `omp`), and no plugin can for other built-in keys; a user custom agent with the same name shadows the plugin tool and its profile), else from the core table in that file. Each session row sends it to clients as the versioned `agent_profile` object (`AgentProfileWire`, `v`); the web client reads it from the row and keeps no per-agent table. A plugin profile sets the presentation fields; one it omits takes a neutral default, not the core entry's value. The host-owned fields always come from the core profile for the agent id (what the daemon executes; neutral for an id with no core entry), under the session's configured reset alias: clear and compact aliases, driven reset, the YOLO mode id, the legacy mode fallback and the fullscreen probe. The one-shot banner patterns, `native_config_agent` and `expands_mcp_env_refs` stay daemon-only and come only from the core table. It changes only the payload clients receive. Prompt execution (reset aliases, queue batching), reviewed status and approval-mode classification (`classify_mode`) read the core profile for the agent id, until the resolved ACP implementation (#5319) supplies provenance. Changing its shape needs a `WIRE_VERSION` bump. An added field doesn't, since the wire reads a missing field as its default.
+A profile holds capability gates, the card-classifier alias map, MCP prefixes and title separator, special-title patterns, the memory path regex and the free-text options (`free_text_options`). `resolve_for` in `src/acp/agent_profiles.rs` takes it from the `[agent_integrations.profile]` declaration of the plugin that wins the tool (see Agent profile in `docs/plugin-api.md`; only a reserved-namespace plugin such as `aoe.claude` can supply the profile of a replaceable bundled fallback key (`claude`, `omp`), and no plugin can for other built-in keys; a user custom agent with the same name shadows the plugin tool and its profile), else from the core table in that file. Each session row sends it to clients as the versioned `agent_profile` object (`AgentProfileWire`, `v`); the web client reads it from the row and keeps no per-agent table. A plugin profile sets the presentation fields; one it omits takes a neutral default, not the core entry's value. The one-shot banner patterns, `native_config_agent`, `expands_mcp_env_refs`, `ignores_mcp_servers` and the fullscreen probe stay daemon-only and come only from the core table. Prompt execution (reset and compact aliases, driven reset, queue batching, the YOLO mode at spawn and reset) and approval-mode classification (`classify_mode`) resolve the picked ACP agent through `resolve_session`, which returns the core profile for that agent id under the session's configured reset alias, the provenance of the registry row that launches it, and the `Execution` prompts run with: core's, with the execution fields of the launching row's own plugin profile applied only when that row is Builtin or Featured. A worker pins its `Execution` at spawn (`WorkerHandle::pinned`, also passed to the runner as `--execution`, which writes it into its first record before the adapter starts), and a reattach restores it from the record, falling back to core's under the session config for a record without one. A live runner not reattached yet is classified from its record the same way. A neutral-boot launch or respawn pins core's execution, since the adapter then runs without the plugin's proxy. Its prompts and its row's client profile read that pin, except that a worker launched through a custom agent's own `agent_acp_cmd` (recorded as `Execution::own_command`) takes the `agent_clear_alias` configured now (`live_execution`), since the daemon drives that reset itself, so a plugin change reaches it only on restart; a session with no worker resolves live. `client_profile` puts the same `Execution` on the client profile, so the payload shows what runs. Classification floors both core's YOLO mode id and the executed one as unattended, so a plugin can add a floor but never lift core's. An agent is reviewed only when its core entry carries the reviewed flag and core or a featured plugin runs it: a non-featured plugin takeover (a dev plugin in `aoe.*` included), the user's `agent_acp_cmd`, a custom tool that inherits an agent through `agent_detect_as` and a request key no row serves stay unreviewed. Changing its shape needs a `WIRE_VERSION` bump. An added field doesn't, since the wire reads a missing field as its default.
 
 Profiles are conservative: an unverified tool surface is omitted rather than guessed, so the generic tool card is the fallback. Mode-picker sources resolve in order: a `category:"mode"` config option, then the ACP `SessionModeState` channel, then, for claude-family agents only, the built-in taxonomy. Subagent indentation needs the adapter to emit `_meta.<namespace>.parentToolUseId` on child tool calls; for a profile that supports subagents the link comes from the delegation `session_message` instead (see Subagent sessions). An off-protocol subagent that streams no children (opencode's `task`) is classified by `ToolCall.raw_name` through the profile's `subagent_tool_names`, not by the mutable title an update overwrites. To diagnose a tool rendering as a generic card, compare the tool-start frame's `tool.kind` / `tool.name` against the profile; the alias map only fires when `kind` is `"other"`.
 
@@ -417,7 +541,7 @@ Profiles are conservative: an unverified tool surface is omitted rather than gue
 
 ## Prompt origin
 
-`UserPromptSent.origin` records where a prompt entered AoE: `dashboard`, `tui`, `cli`, `mcp`, `plugin`, `aoe` (daemon-generated turns) or `unknown`. HTTP clients self-identify with the `X-Aoe-Prompt-Origin` header and the daemon accepts only `dashboard`, `tui` and `cli` from it, never from a body. It is provenance, not proof that a human was present, and `unknown` (missing, forged or pre-origin data) must be treated as untrusted.
+`UserPromptSent.origin` records where a prompt entered AoE: `dashboard`, `tui`, `cli`, `mcp`, `plugin`, `aoe` (daemon-generated turns), `history` (a past prompt replayed by an import or a fork) or `unknown`. HTTP clients self-identify with the `X-Aoe-Prompt-Origin` header and the daemon accepts only `dashboard`, `tui` and `cli` from it, never from a body. It is provenance, not proof that a human was present, and `unknown` (missing, forged or pre-origin data) must be treated as untrusted.
 
 ## Global tuning (`[acp]`)
 
@@ -430,7 +554,8 @@ max_concurrent_workers = 100
 replay_events = 0                 # 0 = unlimited; caps per-session rows (rows of still-open background work are kept) and the client buffer
 node_path = ""
 show_tool_durations = true
-wrap_tool_output = false          # initial line wrap of tool output blocks; each block can toggle
+wrap_tool_output = false          # initial line wrap of tool code and raw blocks, each can toggle; tables and markdown always wrap
+show_message_times = false        # local send time above each prompt and agent turn; full date on hover in the dashboard
 compaction_reminder = false       # opt-in /compact nudge past the threshold
 compaction_reminder_percent = 75  # 1..99
 notice_display = "persistent"     # persistent | timeout | hidden; errors always persist
@@ -440,4 +565,4 @@ auto_stop_idle_secs = 3600        # 0 disables; the next prompt respawns the wor
 rate_limit_auto_resume = false
 ```
 
-Cold-start resume parallelism is a fixed 4 spawns, clamped to `max_concurrent_workers`, to bound Node bootup memory. `auto_stop_idle_secs` stops an event-idle worker with no in-flight turn (the session keeps its sidebar slot and shows `Stopped { reason: "idle_auto_stop" }`); mid-turn workers are never stopped and the check runs about once a minute. `AOE_ACP_NODE=/path/to/node` overrides Node discovery for one process.
+Cold-start resume parallelism is a fixed 4 spawns, clamped to `max_concurrent_workers`, to bound Node bootup memory. `auto_stop_idle_secs` stops an event-idle worker with no in-flight turn (the session keeps its sidebar slot and shows `Stopped { reason: "idle_auto_stop" }`); mid-turn workers are never stopped, nor are workers whose own process may still be woken by a `ScheduleWakeup`, a `Monitor` or background work, and the check runs about once a minute. `AOE_ACP_NODE=/path/to/node` overrides Node discovery for one process.

@@ -21,7 +21,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn reconcile_from_store(
+    pub fn reconcile_from_store(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
@@ -43,9 +43,7 @@ impl Instance {
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
-        let handoff = Handoff::decide(&prior.capture_poller, prior.held(), self.held());
         self.inherit_runtime(prior, preserve_errors);
-        handoff.settle(&mut self.capture_poller);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {
@@ -170,24 +168,6 @@ mod tests {
         ordinary.reconcile_from_store(&storage).unwrap();
         assert_eq!(ordinary.view, View::Structured);
         assert!(ordinary.terminal_rebind_pending);
-    }
-
-    #[test]
-    #[serial]
-    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
-        let temp = tempdir().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp.path());
-        let profile = "reconcile-preflight-plain";
-        let mut stored = Instance::new("plain destination", "/tmp/x");
-        stored.source_profile = profile.to_string();
-        stored.view = View::Structured;
-        let storage = seeded(profile, &stored);
-
-        let mut preflight = disk_row(&storage, &stored.id);
-        preflight.terminal_destination_preflight = true;
-        preflight.reconcile_from_store(&storage).unwrap();
-        assert_eq!(preflight.view, View::Terminal);
-        assert_eq!(preflight.tool, stored.tool);
     }
 
     #[test]

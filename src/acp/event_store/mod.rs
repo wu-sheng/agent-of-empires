@@ -7,11 +7,15 @@ mod checkpoint;
 mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
+pub mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
+pub(crate) mod transcript_grouping;
 mod turns;
 mod wakeups;
+
+pub(crate) use wakeups::rebuild_waits;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +32,7 @@ pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
+pub use replay::last_replay_gap_end;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
@@ -47,17 +52,36 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "TurnStarted",
 ];
 
-/// Background work as its (start, end, id field) events. Teardown and cold
-/// folds find open work by pairing them, so the retention prune pins both
-/// halves, and [`prune_completed_background_work`] drops a pair once it ends.
+/// Paired lifecycle events as (start, start's id path, end, end's id path).
+/// Teardown, cold folds, and unanswered-request checks find open work and
+/// pending attention requests by pairing them, so the retention prune pins both
+/// halves, and [`prune_completed_pairs`] drops a pair once it ends.
 /// Background tasks are pruned by [`prune_background_tasks`] instead.
-const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
+const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
     (
         "BackgroundAgentLaunched",
+        "BackgroundAgentLaunched.agent_id",
         "BackgroundAgentCompleted",
-        "agent_id",
+        "BackgroundAgentCompleted.agent_id",
     ),
-    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
+    (
+        "WorkflowRunStarted",
+        "WorkflowRunStarted.run_id",
+        "WorkflowRunFinished",
+        "WorkflowRunFinished.run_id",
+    ),
+    (
+        "ApprovalRequested",
+        "ApprovalRequested.approval.nonce",
+        "ApprovalResolved",
+        "ApprovalResolved.nonce",
+    ),
+    (
+        "ElicitationRequested",
+        "ElicitationRequested.elicitation.nonce",
+        "ElicitationResolved",
+        "ElicitationResolved.nonce",
+    ),
 ];
 
 /// How often (in seqs) a session's completed background work and superseded
@@ -65,8 +89,9 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work and task events and a run's latest progress (one row per
-/// run, see [`replace_run_progress`]).
+/// background work and task events, a run's latest progress (one row per
+/// run, see [`replace_run_progress`]), and `AgentSwitched`, which bounds the
+/// subagent queries.
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -74,6 +99,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AcpSessionAssigned",
     "SessionContextReset",
     "SessionCleared",
+    "AgentSwitched",
     "PromptCapabilities",
     "AuthStatusUpdated",
     "TurnStarted",
@@ -85,7 +111,15 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "WorkflowRunFinished",
     "WorkflowRunProgress",
     "SubagentUpdated",
+    "ApprovalRequested",
+    "ApprovalResolved",
+    "ElicitationRequested",
+    "ElicitationResolved",
 ];
+
+/// Turn ids a provider pushed, kept beside the log: a re-push has to be refused even when
+/// the turn carried no agent text or retention has since dropped its rows.
+const PROVIDER_TURN_TABLE: &str = "acp_provider_turns";
 
 /// Idle read connections kept open; concurrent reads beyond this open more.
 const MAX_IDLE_READERS: usize = 4;
@@ -102,19 +136,59 @@ pub struct EventStore {
     /// Bumped after every committed write a projection of the log can see.
     revision: AtomicU64,
     /// Event rows the replay pages have read.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     rows_read: AtomicU64,
     /// Most event rows one replay read returned.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     largest_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
+}
+
+/// What recording a provider-pushed turn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAppend {
+    /// The seqs the turn occupies and when it was stored, so a live subscriber can
+    /// be sent the same block.
+    Appended {
+        first_seq: u64,
+        last_seq: u64,
+        recorded_at: crate::time::Timestamp,
+    },
+    /// The turn was already in the log, so nothing was written.
+    Duplicate,
+}
+
+/// Create the provider turn table if this database predates it.
+fn ensure_provider_turns(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {PROVIDER_TURN_TABLE} (
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, turn_id)
+        ) WITHOUT ROWID"
+    ))
+    .context("create provider turn table")
+}
+
+/// Whether `turn_id` already names a turn in this session, by the turn's own record rather
+/// than by the text it carried: a tool-only turn and a turn whose rows retention dropped are
+/// both still present here.
+fn provider_turn_present(conn: &Connection, session_id: &str, turn_id: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            &format!("SELECT 1 FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1 AND turn_id = ?2"),
+            rusqlite::params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn open_reader(db_path: &Path) -> Result<Connection> {
@@ -164,11 +238,22 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
+        transcript_grouping::ensure_schema(&conn)?;
+        if max_events_per_session != 0 {
+            transcript_grouping::clear(&conn)?;
+        }
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
+        ensure_provider_turns(&conn)?;
+        wakeups::ensure_waits(&conn).context("create waits table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -193,13 +278,13 @@ impl EventStore {
             schema,
             max_events_per_session,
             revision: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             rows_read: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             largest_read: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             through_fails: std::sync::atomic::AtomicBool::new(false),
@@ -209,7 +294,7 @@ impl EventStore {
     }
 
     #[cfg(any(test, debug_assertions))]
-    pub(crate) fn temporary_for_test(max_events_per_session: usize) -> Result<Self> {
+    pub fn temporary_for_test(max_events_per_session: usize) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let mut store = Self::open(
             &directory.path().join("acp_events.db"),
@@ -224,8 +309,8 @@ impl EventStore {
         self.revision.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(crate) fn rows_read(&self) -> u64 {
+    #[cfg(any(test, debug_assertions))]
+    pub fn rows_read(&self) -> u64 {
         self.rows_read.load(Ordering::SeqCst)
     }
 
@@ -247,7 +332,7 @@ impl EventStore {
         self.largest_read.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn count_read(&self, rows: usize) {
         self.rows_read.fetch_add(rows as u64, Ordering::SeqCst);
         self.largest_read.fetch_max(rows as u64, Ordering::SeqCst);
@@ -257,25 +342,40 @@ impl EventStore {
         self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[track_caller]
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        read_stats::record("writer_conn");
+        conn
     }
 
+    #[track_caller]
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
-        self.read_conn
-            .as_ref()
-            .unwrap_or(&self.conn)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        match self.read_conn.as_ref() {
+            Some(conn) => {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("shared_read_conn");
+                conn
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("writer_conn");
+                conn
+            }
+        }
     }
     /// A connection for read-only queries that does not wait on writes.
+    #[track_caller]
     fn reader(&self) -> ReadConn<'_> {
         if self.read_conn.is_none() {
             return ReadConn::Writer(self.conn());
         }
         let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
-            Ok(conn) => ReadConn::Pooled(self, Some(conn)),
+            Ok(conn) => {
+                read_stats::record("pooled_read");
+                ReadConn::Pooled(self, Some(conn))
+            }
             Err(e) => {
                 warn!(target: "acp.event_store", "read handle unavailable; reading on the writer: {e:#}");
                 ReadConn::Writer(self.conn())
@@ -284,8 +384,8 @@ impl EventStore {
     }
 
     /// Make every query on the event table fail, or restore it.
-    #[cfg(test)]
-    pub(crate) fn test_set_unavailable(&self, unavailable: bool) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_unavailable(&self, unavailable: bool) {
         let (from, to) = if unavailable {
             ("acp_events", "acp_events_offline")
         } else {
@@ -296,16 +396,30 @@ impl EventStore {
             .unwrap();
     }
 
+    /// Make only the lookup of pending waits fail.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_wait_reads(&self) {
+        self.conn()
+            .execute_batch(&format!("DROP TABLE {}", wakeups::WAITS_TABLE))
+            .unwrap();
+    }
+
+    /// Forget the waits and read them back from the log, as the update to their table does.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_rebuild_waits(&self) {
+        rebuild_waits(&mut self.conn()).unwrap();
+    }
+
     /// Make the replay floor read fail while the bounds and row scans keep working.
-    #[cfg(test)]
-    pub(crate) fn test_fail_floor_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_floor_reads(&self) {
         self.floor_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make every append fail while reads keep working, or restore appends.
-    #[cfg(test)]
-    pub(crate) fn test_set_writes_failing(&self, failing: bool) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_writes_failing(&self, failing: bool) {
         let sql = if failing {
             "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
              BEGIN SELECT RAISE(ABORT, 'injected'); END"
@@ -324,14 +438,24 @@ impl EventStore {
 
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
+        self.record_stamped(session_id, seq, event).map(|_| ())
+    }
+
+    /// [`Self::record`], returning the time it stored for the event.
+    pub fn record_stamped(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+    ) -> Result<crate::time::Timestamp> {
         let json = serde_json::to_string(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
         self.record_json(session_id, seq, event, json)
     }
 
     /// Append `events` as seqs `1..` in one transaction, for seeding long logs.
-    #[cfg(test)]
-    pub(crate) fn test_record_all(&self, session_id: &str, events: &[Event]) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_record_all(&self, session_id: &str, events: &[Event]) {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction().unwrap();
@@ -356,13 +480,34 @@ impl EventStore {
         observed_at_ms: i64,
         source_window: &str,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        self.record_rate_limit(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Append a `RateLimit`, stamped with the account the launch that hit it ran on, and with
+    /// `inherited` (see [`Self::record_inherited_rate_limit`]) when its reset was copied.
+    /// Returns the time it stored for the event.
+    pub fn record_rate_limit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        inherited: Option<(i64, &str)>,
+        account: Option<&str>,
+    ) -> Result<crate::time::Timestamp> {
+        let json = rate_limit_json(session_id, seq, event, inherited, account)?;
         self.record_json(session_id, seq, event, json)
     }
 
     /// [`Self::record_inherited_rate_limit`] with the event's own recorded time.
-    #[cfg(test)]
-    pub(crate) fn record_inherited_rate_limit_at(
+    #[cfg(any(test, debug_assertions))]
+    pub fn record_inherited_rate_limit_at(
         &self,
         session_id: &str,
         seq: u64,
@@ -371,7 +516,13 @@ impl EventStore {
         source_window: &str,
         created_at_ms: i64,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        let json = rate_limit_json(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )?;
         events::insert_event(
             &self.conn(),
             &self.schema,
@@ -383,15 +534,95 @@ impl EventStore {
         Ok(())
     }
 
-    fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
+    /// Record a provider-pushed block at `allocated_first`, the seq the supervisor's allocator
+    /// reserved for it. A stored seq beyond that reservation wins, so a counter that is behind
+    /// the log never overwrites a row.
+    pub fn append_provider_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        allocated_first: u64,
+        events: &[Event],
+    ) -> Result<TurnAppend> {
+        if events.is_empty() {
+            anyhow::bail!("a transcript append needs at least one event");
+        }
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if provider_turn_present(&tx, session_id, turn_id)? {
+            return Ok(TurnAppend::Duplicate);
+        }
+        let highest: i64 = tx.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?;
+        let mut last_seq = u64::try_from(highest)?.max(allocated_first.saturating_sub(1));
+        let first_seq = last_seq + 1;
+        for event in events {
+            last_seq += 1;
+            let json = serde_json::to_string(event)?;
+            events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+        }
+        // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
+        tx.execute(
+            &format!("INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id) VALUES (?1, ?2)"),
+            rusqlite::params![session_id, turn_id],
+        )?;
+        tx.commit()?;
+        self.bump_revision();
+        events::prune_retention(
+            &conn,
+            &self.schema,
+            session_id,
+            self.max_events_per_session,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        );
+        Ok(TurnAppend::Appended {
+            first_seq,
+            last_seq,
+            recorded_at: crate::time::Timestamp::from_millis(now_ms)
+                .unwrap_or_else(crate::time::Timestamp::now),
+        })
+    }
+
+    fn record_json(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        json: String,
+    ) -> Result<crate::time::Timestamp> {
+        // Millisecond precision, so a live fold matches what a replay reads back.
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
+        // A repeated seq keeps its first write, so report that write's time.
+        let stored_ms = if inserted != 0 {
+            now_ms
+        } else {
+            tx.query_row(
+                &format!(
+                    "SELECT created_at FROM {} WHERE session_id = ?1 AND seq = ?2",
+                    self.schema.events_table()
+                ),
+                rusqlite::params![session_id, seq as i64],
+                |row| row.get(0),
+            )?
+        };
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
+            wakeups::track_waits(&tx, session_id, seq, event, now_ms)?;
             if let Event::WorkflowRunProgress { run_id, .. } = event {
                 replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+            }
+            if self.max_events_per_session == 0 {
+                transcript_grouping::record(&tx, session_id, seq, event)?;
             }
         }
         tx.commit()?;
@@ -425,22 +656,23 @@ impl EventStore {
                 session_id,
                 self.max_events_per_session,
             ) {
-                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_completed_pairs(&conn, &self.schema, session_id, cutoff);
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
-        Ok(())
+        Ok(crate::time::Timestamp::from_millis(stored_ms)
+            .unwrap_or_else(crate::time::Timestamp::now))
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
     /// Hold the writer connection, as a slow save does.
-    #[cfg(test)]
-    pub(crate) fn hold_writer(&self) -> MutexGuard<'_, Connection> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn hold_writer(&self) -> MutexGuard<'_, Connection> {
         self.conn()
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_at(
+    #[cfg(any(test, debug_assertions))]
+    pub fn record_at(
         &self,
         session_id: &str,
         seq: u64,
@@ -448,14 +680,9 @@ impl EventStore {
         created_at_ms: i64,
     ) -> Result<()> {
         let json = serde_json::to_string(event)?;
-        events::insert_event(
-            &self.conn(),
-            &self.schema,
-            session_id,
-            seq,
-            &json,
-            created_at_ms,
-        )?;
+        let conn = self.conn();
+        events::insert_event(&conn, &self.schema, session_id, seq, &json, created_at_ms)?;
+        wakeups::track_waits(&conn, session_id, seq, event, created_at_ms)?;
         Ok(())
     }
 
@@ -494,7 +721,7 @@ impl EventStore {
         collected
     }
 
-    pub(crate) fn highest_seq_checked(&self, session_id: &str) -> Result<u64> {
+    pub fn highest_seq_checked(&self, session_id: &str) -> Result<u64> {
         let seq: i64 = self.conn().query_row(
             &format!(
                 "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
@@ -506,7 +733,7 @@ impl EventStore {
         Ok(u64::try_from(seq)?)
     }
 
-    pub(crate) fn handoff_context_event(
+    pub fn handoff_context_event(
         &self,
         session_id: &str,
         after: u64,
@@ -523,7 +750,7 @@ impl EventStore {
             })
             .transpose()
     }
-    pub(crate) fn delete_session_checked(&self, session_id: &str) -> Result<()> {
+    pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for table in [
@@ -533,6 +760,8 @@ impl EventStore {
             self.schema.rate_limit_budgets_table(),
             checkpoint::CHECKPOINT_TABLE,
             transcript_checkpoint::TABLE,
+            PROVIDER_TURN_TABLE,
+            wakeups::WAITS_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -544,7 +773,7 @@ impl EventStore {
         Ok(())
     }
 
-    pub(crate) fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
+    pub fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
         let conn = self.conn();
         let mut statement = conn.prepare(&format!(
         "SELECT event_json FROM {} WHERE session_id = ?1 AND seq > ?2 AND discriminant = 'Stopped' ORDER BY seq DESC",
@@ -556,7 +785,7 @@ impl EventStore {
         )?;
         for json in rows {
             match serde_json::from_str::<Event>(&json?)? {
-                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { reason, .. } if reason == "user_stopped" => return Ok(true),
                 Event::Stopped { .. } => {}
                 _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
             }
@@ -571,6 +800,12 @@ impl EventStore {
             let deleted = conn.transaction().and_then(|tx| {
                 checkpoint::delete(&tx, session_id);
                 transcript_checkpoint::delete(&tx, session_id)?;
+                for table in [PROVIDER_TURN_TABLE, wakeups::WAITS_TABLE] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                        rusqlite::params![session_id],
+                    )?;
+                }
                 let deleted = events::delete_topic(&tx, &self.schema, session_id);
                 tx.commit().map(|()| deleted)
             });
@@ -597,6 +832,10 @@ fn replace_run_progress(
     session_id: &str,
     run_id: &str,
 ) -> Result<()> {
+    let stateful = transcript_grouping::stored_states_to_delete(conn, session_id, run_id)?;
+    if conn.is_autocommit() {
+        anyhow::bail!("transaction ended while reading transcript grouping for {session_id}");
+    }
     conn.execute(
         &format!(
             "DELETE FROM {t} WHERE session_id = ?1
@@ -610,7 +849,7 @@ fn replace_run_progress(
         rusqlite::params![session_id, run_id],
     )
     .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
-    Ok(())
+    transcript_grouping::carry_over_deleted(conn, session_id, &stateful)
 }
 
 /// Deletes every `TurnStarted` past the retention cutoff except the newest,
@@ -634,10 +873,11 @@ fn prune_superseded_turn_starts(
     }
 }
 
-/// Deletes background work that has ended and fell past the retention cutoff,
-/// leaving open work pinned. Starts go first, so an end is never removed while
-/// its start survives (that start would then read as open).
-fn prune_completed_background_work(
+/// Deletes paired lifecycle events that have ended and fell past the retention
+/// cutoff, leaving open work and unanswered attention requests pinned. Starts go
+/// first, so an end is never removed while its start survives (that start would
+/// then read as open).
+fn prune_completed_pairs(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
@@ -660,7 +900,7 @@ fn prune_completed_background_work(
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
-    for (start, end, id) in BACKGROUND_WORK_EVENTS {
+    for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let delete_started = format!(
             "DELETE FROM {events} AS started
@@ -670,8 +910,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS ended
                    WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
                      AND ended.seq > started.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
@@ -681,8 +921,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS started
                    WHERE started.session_id = ?1 AND started.discriminant = '{start}'
                      AND started.seq < ended.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         for sql in [delete_started, delete_ended] {
             if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
@@ -835,28 +1075,33 @@ fn prune_background_tasks(
     Ok(())
 }
 
-/// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
-fn inherited_json(
+/// A `RateLimit`'s JSON with its stamps, see `record_rate_limit`.
+fn rate_limit_json(
     session_id: &str,
     seq: u64,
     event: &Event,
-    observed_at_ms: i64,
-    source_window: &str,
+    inherited: Option<(i64, &str)>,
+    account: Option<&str>,
 ) -> Result<String> {
     let mut value = serde_json::to_value(event)
         .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
     let object = value
         .get_mut("RateLimit")
         .and_then(serde_json::Value::as_object_mut)
-        .context("inherited reset on an event that is not a RateLimit")?;
-    object.insert(
-        rate_limit::INHERITED_OBSERVATION_KEY.into(),
-        observed_at_ms.into(),
-    );
-    object.insert(
-        rate_limit::INHERITED_WINDOW_KEY.into(),
-        source_window.into(),
-    );
+        .context("rate-limit stamp on an event that is not a RateLimit")?;
+    if let Some((observed_at_ms, source_window)) = inherited {
+        object.insert(
+            rate_limit::INHERITED_OBSERVATION_KEY.into(),
+            observed_at_ms.into(),
+        );
+        object.insert(
+            rate_limit::INHERITED_WINDOW_KEY.into(),
+            source_window.into(),
+        );
+    }
+    if let Some(account) = account {
+        object.insert(rate_limit::ACCOUNT_KEY.into(), account.into());
+    }
     Ok(value.to_string())
 }
 
@@ -987,7 +1232,7 @@ pub(super) mod test_support {
         events.iter().map(|(seq, _)| *seq).collect()
     }
 
-    pub(in crate::acp::event_store) use crate::acp::state::test_support::{
+    pub use crate::acp::state::test_support::{
         chunk as agent_chunk, prompt as user_prompt, stopped,
     };
 
@@ -1004,22 +1249,59 @@ pub(super) mod test_support {
             diffs: Vec::new(),
         }
     }
+
+    pub(in crate::acp::event_store) fn approval(nonce: &str) -> Event {
+        Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                tool_call: tool_call("tc-approval"),
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn approval_resolved(nonce: &str) -> Event {
+        Event::ApprovalResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            decision: crate::acp::approvals::ApprovalDecision::Allow,
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation(nonce: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                message: "Pick".into(),
+                title: None,
+                description: None,
+                tool_call_id: None,
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation_resolved(nonce: &str) -> Event {
+        Event::ElicitationResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            outcome: crate::acp::elicitations::ElicitationOutcome::Accepted,
+            answers: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_support::*;
     use super::*;
-
-    #[test]
-    fn every_non_substantive_event_is_retention_pinned() {
-        for name in NON_SUBSTANTIVE_EVENT_DISCRIMINANTS {
-            assert!(
-                RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
-                "{name}"
-            );
-        }
-    }
 
     #[test]
     fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
@@ -1060,11 +1342,62 @@ mod tests {
         }
     }
 
+    /// An unanswered attention request survives the retention cap, and its
+    /// resolved pair is reclaimed at the next sweep so the pin stays bounded.
+    #[test]
+    fn attention_request_pairs_are_pinned_until_resolved_then_swept() {
+        use crate::acp::approvals::Nonce;
+
+        let (_tmp, store) = open_store(2);
+        record_from(&store, "s-1", 1, [approval("a"), elicitation("e")]);
+        record_from(
+            &store,
+            "s-1",
+            3,
+            (0..62).map(|i| agent_chunk(&format!("chunk-{i}"))),
+        );
+        assert_eq!(store.unresolved_approval_nonces("s-1"), [Nonce("a".into())]);
+        assert_eq!(
+            store.unresolved_elicitation_nonces("s-1"),
+            [Nonce("e".into())]
+        );
+
+        record_from(
+            &store,
+            "s-1",
+            65,
+            [approval_resolved("a"), elicitation_resolved("e")],
+        );
+        record_from(
+            &store,
+            "s-1",
+            67,
+            (0..62).map(|i| agent_chunk(&format!("later-{i}"))),
+        );
+
+        let kept = seqs(&store.replay_from("s-1", 0));
+        for gone in [1, 2, 65, 66] {
+            assert!(
+                !kept.contains(&gone),
+                "a resolved pair kept seq {gone}: {kept:?}"
+            );
+        }
+        assert!(store.unresolved_approval_nonces("s-1").is_empty());
+        assert!(store.unresolved_elicitation_nonces("s-1").is_empty());
+    }
+
     #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
-        store.record("s-1", 1, &user_prompt("hi")).unwrap();
-        store.record("s-1", 1, &Event::ThinkingStarted).unwrap();
+        store
+            .record_at("s-1", 1, &user_prompt("hi"), 1_000)
+            .unwrap();
+        let again = store.record_stamped("s-1", 1, &Event::ThinkingStarted);
+        assert_eq!(
+            again.ok(),
+            crate::time::Timestamp::from_millis(1_000),
+            "a repeated seq reports its first write's time"
+        );
         store.record("s-1", 2, &agent_chunk("hi back")).unwrap();
         store.record("s-2", 1, &Event::ThinkingStarted).unwrap();
         drop(store);
@@ -1144,57 +1477,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retention_drops_the_oldest_but_keeps_snapshot_events() {
-        let (_tmp, store) = open_store(3);
-        record_from(&store, "plain", 1, (1..=5).map(|_| Event::ThinkingStarted));
-        assert_eq!(seqs(&store.replay_from("plain", 0)), [3, 4, 5]);
-
-        let snapshots = [
-            Event::AvailableCommandsUpdated { commands: vec![] },
-            Event::ModesAvailable {
-                current_mode_id: "default".into(),
-                modes: vec![],
-            },
-            Event::AcpSessionAssigned {
-                acp_session_id: "acp-xyz".into(),
-            },
-            Event::TurnStarted {
-                generation: 1,
-                ordinal: 1,
-            },
-        ];
-        record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
-        let kept = seqs(&store.replay_from("s-1", 0));
-        for seq in [1, 2, 3, 4, 20] {
-            assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
-        }
-        assert!(
-            !kept.contains(&5),
-            "stale transcript event leaked: {kept:?}"
-        );
-        assert!(store.lowest_seq("plain").unwrap() > 1);
-
-        // The prune matches snapshot rows by their serialized prefix.
-        let cases = [
-            (
-                Event::AvailableCommandsUpdated { commands: vec![] },
-                "AvailableCommandsUpdated",
-            ),
-            (
-                Event::CurrentModeChanged {
-                    current_mode_id: "default".into(),
-                },
-                "CurrentModeChanged",
-            ),
-        ];
-        for (event, name) in cases {
-            let json = serde_json::to_string(&event).unwrap();
-            assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
-        }
-    }
-
     fn pinned_event(name: &str) -> Event {
         use crate::acp::state::{
             AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
@@ -1216,6 +1498,11 @@ mod tests {
                 reason: "lost".into(),
             },
             "SessionCleared" => Event::SessionCleared,
+            "AgentSwitched" => Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
             "PromptCapabilities" => Event::PromptCapabilities {
                 image: false,
                 audio: false,
@@ -1294,6 +1581,10 @@ mod tests {
                 },
                 at: now(),
             },
+            "ApprovalRequested" => approval("a"),
+            "ApprovalResolved" => approval_resolved("a"),
+            "ElicitationRequested" => elicitation("e"),
+            "ElicitationResolved" => elicitation_resolved("e"),
             "TurnStarted" => Event::TurnStarted {
                 generation: 1,
                 ordinal: 1,
@@ -1349,6 +1640,106 @@ mod tests {
         assert!(
             !kept.contains(&3),
             "non-pinned NULL rows survived: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_turn_lands_as_one_contiguous_block() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        let turn = |id: &str, text: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        assert!(matches!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 2,
+                last_seq: 3,
+                ..
+            }
+        ));
+        assert_eq!(store.highest_seq("s"), 3);
+        // A re-pushed turn writes nothing, so its seqs never move.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Duplicate
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A later turn continues after the one before it.
+        assert!(matches!(
+            store
+                .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2", "b"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 4,
+                last_seq: 5,
+                ..
+            }
+        ));
+        assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
+        assert!(
+            store
+                .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
+                .is_err(),
+            "an empty turn is not a turn"
+        );
+    }
+
+    #[test]
+    fn a_re_pushed_turn_is_refused_after_retention_drops_its_rows() {
+        // One kept row: recording the second turn prunes the first turn's block.
+        let store = EventStore::temporary_for_test(1).unwrap();
+        let turn = |id: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: "carried".into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+            .unwrap();
+        store
+            .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2"))
+            .unwrap();
+        assert_eq!(
+            seqs(&store.replay_from("s", 0)),
+            vec![4],
+            "retention dropped the first turn's rows"
+        );
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "the identity outlives the rows it was recorded with"
         );
     }
 }

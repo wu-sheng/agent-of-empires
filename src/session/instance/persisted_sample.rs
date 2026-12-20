@@ -60,6 +60,9 @@ pub(crate) fn instance() -> Value {
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
+    let pane = json!({"session_id": "$1", "pane_id": "%1", "pane_pid": 123});
+    let birth = json!({"boot_id": "boot", "start_id": "start"});
+    let server = json!({"socket": "/tmux", "pid": 42, "birth": birth});
 
     let terminal_handoff = json!({
         "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
@@ -98,6 +101,12 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
+            "receipt": {"identity": pane, "server": server},
+            "birth_inventory": {
+                "socket": "/tmux",
+                "server": server,
+                "panes": [{"identity": pane, "birth": birth}],
+            },
         },
         "selector_ended": true,
     });
@@ -122,6 +131,7 @@ pub(crate) fn instance() -> Value {
         "created_at": when,
         "last_accessed_at": when,
         "idle_entered_at": when,
+        "last_idle_at": when,
         "launch_executable": "/bin/claude",
         "archived_at": when,
         "ignored_at": when,
@@ -143,9 +153,10 @@ pub(crate) fn instance() -> Value {
         "plugin_meta": {"aoe.web": {"key": "value"}},
         "created_by_plugin": "aoe.web",
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
-        "suggestion": {"provider_id": "p", "id": "i", "profile": "default"},
+        "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     let rest = json!({
+        "account_pinned": true,
         "pending_initial_turn": {
             "text": "go",
             "attachments": [{
@@ -170,9 +181,11 @@ pub(crate) fn instance() -> Value {
             "origin": "cli",
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
+        "prompt_receipts": { "prompt-id": "delivered" },
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
+        "default_instructions_sent": true,
         "worktree_info": {
             "branch": "b",
             "main_repo_path": "/repo",
@@ -229,6 +242,7 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",
         "agent_session_binding": conversation,
@@ -237,6 +251,17 @@ pub(crate) fn instance() -> Value {
         "sandbox_launch": {"launch_id": "l", "container": container},
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
+        "unproven_native_birth_generation": 5_000_000_000_u64,
+        "native_birth_checkpoint": {
+            "generation": 5_000_000_000_u64,
+            "session_name": "agent",
+            "receipt": {"identity": pane, "server": server},
+            "prior": state,
+            "launched": state,
+            "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
+            "launch_executable": "/bin/claude",
+            "omp_capture_metadata": omp,
+        },
         "prior_tool_session_ids": {"claude": {
             "agent_session_id": "sid",
             "agent_session_binding": conversation,
@@ -245,6 +270,7 @@ pub(crate) fn instance() -> Value {
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+        "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
         "notify_on_error": true,
@@ -271,5 +297,29 @@ pub(crate) fn instance() -> Value {
             .unwrap()
             .extend(part.as_object().unwrap().clone());
     }
+    row.as_object_mut().unwrap().insert(
+        "pending_attach_move".to_owned(),
+        json!({
+            "from": "/work/primary",
+            "to": "/workspace/primary",
+            "primary": {"dev": 1, "ino": 2},
+            "source_parent": {"dev": 1, "ino": 3},
+            "workspace": {"dev": 1, "ino": 4},
+            "main_repo": "/repo",
+            "repair": {
+                "admin": "/repo/.git/worktrees/primary",
+                "admin_identity": {"dev": 1, "ino": 5},
+                "gitfile": [1],
+                "backlink": [2],
+                "relative": false,
+                "submodules": [{
+                    "checkout": {"relative": [1], "gitdir": [2]},
+                    "worktree_identity": {"dev": 1, "ino": 6},
+                    "admin_identity": {"dev": 1, "ino": 7},
+                    "gitfile": [3]
+                }]
+            }
+        }),
+    );
     round_trip_sample::<Instance>(row)
 }

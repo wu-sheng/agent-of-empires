@@ -37,6 +37,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe session unsnooze`↴](#aoe-session-unsnooze)
 * [`aoe session pin`↴](#aoe-session-pin)
 * [`aoe session unpin`↴](#aoe-session-unpin)
+* [`aoe session hide`↴](#aoe-session-hide)
+* [`aoe session unhide`↴](#aoe-session-unhide)
 * [`aoe session archive`↴](#aoe-session-archive)
 * [`aoe session unarchive`↴](#aoe-session-unarchive)
 * [`aoe session restore`↴](#aoe-session-restore)
@@ -48,6 +50,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe group create`↴](#aoe-group-create)
 * [`aoe group delete`↴](#aoe-group-delete)
 * [`aoe group move`↴](#aoe-group-move)
+* [`aoe group hide`↴](#aoe-group-hide)
+* [`aoe group unhide`↴](#aoe-group-unhide)
 * [`aoe plugin`↴](#aoe-plugin)
 * [`aoe plugin list`↴](#aoe-plugin-list)
 * [`aoe plugin info`↴](#aoe-plugin-info)
@@ -246,6 +250,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -295,7 +300,7 @@ Configure the default Structured view in one run: the bundled aoe-agent adapter,
 
 ###### **Options:**
 
-* `--quick` — Never prompt. The bundled adapter is installed only with `--install-adapter` or an `acp.allow_agent_install` already set; otherwise the command that installs it is printed
+* `--quick` — Never prompt. With `acp.auto_install_adapters` off, the bundled adapter is installed only with `--install-adapter`; otherwise the command that installs it is printed
 * `--install-adapter` — Consent to installing the bundled `aoe-agent` adapter into the data dir (no global npm install, no sudo)
 * `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of the bundled one. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
 
@@ -501,6 +506,8 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `unsnooze` — Wake a snoozed session immediately
 * `pin` — Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
 * `unpin` — Unpin a session
+* `hide` — Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+* `unhide` — Unhide a session. One in a hidden group stays hidden until the group is unhidden
 * `archive` — Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
 * `unarchive` — Unarchive a session, returning it to its place in the list
 * `restore` — Restore a trashed session, returning it to its prior bucket with its transcript and metadata intact. See #2489
@@ -795,6 +802,30 @@ Unpin a session
 
 
 
+## `aoe session hide`
+
+Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+
+**Usage:** `aoe session hide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
+## `aoe session unhide`
+
+Unhide a session. One in a hidden group stays hidden until the group is unhidden
+
+**Usage:** `aoe session unhide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
 ## `aoe session archive`
 
 Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
@@ -884,6 +915,8 @@ Manage groups for organizing sessions
 * `create` — Create a new group
 * `delete` — Delete a group
 * `move` — Move session to group
+* `hide` — Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+* `unhide` — Unhide a group
 
 
 
@@ -941,6 +974,30 @@ Move session to group
 
 * `<IDENTIFIER>` — Session ID or title
 * `<GROUP>` — Target group
+
+
+
+## `aoe group hide`
+
+Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+
+**Usage:** `aoe group hide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
+
+
+
+## `aoe group unhide`
+
+Unhide a group
+
+**Usage:** `aoe group unhide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
 
 
 
@@ -1037,7 +1094,7 @@ Install an external plugin from a `gh:owner/repo[@ref]` slug or a local director
 ###### **Options:**
 
 * `--yes` — Grant all requested capabilities without prompting
-* `--dev` — Install a local directory as a dev plugin: it may claim a reserved `aoe.*` / `agent-of-empires.*` id, is never featured, and is refused under `aoe serve --remote`
+* `--dev` — Install a local directory as a dev plugin: it may claim a reserved `aoe.*` / `agent-of-empires.*` id, is never featured, keeps `aoe serve --remote` from starting while active, and stays inactive on a Daemon already running it
 
 
 
@@ -1397,7 +1454,7 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run)
+* `-f`, `--force` — Actually remove worktrees (default is dry-run), except those with uncommitted changes
 
 
 
@@ -2131,11 +2188,8 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Attempt safe remediations: download the bundled Node runtime if none is present, then install the pinned npm ACP adapter into the data dir with that Node's own npm (no global install, no sudo). Installs claude-agent-acp by default; each adapter is a separate several-hundred-MB tree, so pick others with --adapter
-* `--adapter <ADAPTER>` — Adapter to install with --fix (repeatable). Defaults to claude-agent-acp
-
-  Possible values: `claude-agent-acp`, `codex-acp`, `pi-acp`, `aoe-agent`
-
+* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
+* `--adapter <ADAPTER>` — Agent id or adapter binary to fix (repeatable). Defaults to claude-agent-acp
 * `--all-adapters` — Install every pinned adapter with --fix instead of just the default one
 
 

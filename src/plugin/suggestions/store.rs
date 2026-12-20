@@ -89,7 +89,7 @@ pub(super) fn record_status(
     Ok(())
 }
 
-pub(crate) fn set_source(
+pub fn set_source(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -157,7 +157,7 @@ pub(crate) fn find_item(
 /// Whether `origin` names an active provider's live, non-stale item in the
 /// profile's store: what a session may be recorded as started from, the same
 /// bar `prepare` applies.
-pub(crate) fn is_published(
+pub fn is_published(
     conn: &Connection,
     profile: &str,
     providers: &[Provider],
@@ -174,7 +174,7 @@ pub(crate) fn is_published(
 /// `expected` names an occurrence other than the stored one, so a client that
 /// acted on stale content never hides a newer occurrence. A permanent dismissal
 /// is not weakened by a later trigger-scoped one.
-pub(crate) fn set_dismissed(
+pub fn set_dismissed(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -275,11 +275,7 @@ fn interleave(lists: Vec<Vec<Value>>) -> Vec<Value> {
     }
 }
 
-pub(crate) fn snapshot(
-    conn: &Connection,
-    profile: &str,
-    providers: &[Provider],
-) -> anyhow::Result<Value> {
+pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> anyhow::Result<Value> {
     let dismissals: HashMap<(String, String), String> = conn
         .prepare(LIVE_DISMISSALS_SQL)?
         .query_map([profile], |row| {
@@ -373,7 +369,7 @@ pub(crate) fn snapshot(
 
 /// The primary Session of each linked item, as snapshot JSON keyed by
 /// `(provider_id, id)`, for links whose Session is live. Trashed Sessions do not count.
-pub(crate) fn started_sessions<'a>(
+pub fn started_sessions<'a>(
     links: &[Link],
     instances: impl IntoIterator<Item = &'a Instance>,
 ) -> HashMap<(String, String), Value> {
@@ -403,7 +399,7 @@ pub(crate) fn started_sessions<'a>(
 }
 
 /// Sets `started_session` on the snapshot items that have one.
-pub(crate) fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
+pub fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
     let Some(items) = snapshot["items"].as_array_mut() else {
         return;
     };
@@ -430,7 +426,7 @@ pub(super) fn check_mapping_key(key: &str) -> Result<(), String> {
 
 /// A mapping's paths as the registered paths they name, or the first
 /// violation. Run before storing; stored rows may go stale afterwards.
-pub(crate) fn normalize_mapping(
+pub fn normalize_mapping(
     mapping_key: &str,
     paths: &[String],
     registered: &[Project],
@@ -455,7 +451,7 @@ pub(crate) fn normalize_mapping(
     Ok(stored)
 }
 
-pub(crate) fn put_mapping(
+pub fn put_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -477,7 +473,7 @@ pub(crate) fn put_mapping(
 }
 
 /// `true` when a row existed.
-pub(crate) fn delete_mapping(
+pub fn delete_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -510,7 +506,7 @@ pub(super) fn get_mapping(
 /// Every stored mapping of the profile, including those of inactive
 /// providers, so orphaned rows stay visible and removable. Paths are returned
 /// as stored, stale or not.
-pub(crate) fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
+pub fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
     let rows: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT provider_id, mapping_key, projects_json FROM suggestion_mappings
@@ -532,50 +528,6 @@ pub(crate) fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<
 mod tests {
     use super::fixtures::*;
     use super::*;
-
-    #[test]
-    fn providers_interleave_in_saved_order_each_keeping_its_own_order() {
-        let conn = store();
-        let other = Provider {
-            id: "acme.other".into(),
-            ..provider()
-        };
-        let providers = [provider(), other];
-        conn.execute_batch(
-            "INSERT INTO suggestion_provider_prefs (profile, provider_id, enabled) VALUES
-             ('p', 'acme.github', 1), ('p', 'acme.other', 1);",
-        )
-        .unwrap();
-        let publish_for = |id: &str, ids: &[&str]| {
-            let items: Vec<_> = ids.iter().map(|i| item(i, "assigned")).collect();
-            set(
-                &conn,
-                "p",
-                id,
-                &spec(),
-                aoe_plugin_api::API_VERSION,
-                &json!({ "items": items }),
-            )
-            .unwrap();
-        };
-        publish_for("acme.github", &["a1", "a2", "a3"]);
-        publish_for("acme.other", &["b1"]);
-        let read = |conn: &Connection| {
-            let snapshot = snapshot(conn, "p", &providers).unwrap();
-            ids(&snapshot)
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(read(&conn), ["a1", "b1", "a2", "a3"]);
-
-        let patch =
-            serde_json::from_value(json!({ "provider_order": ["acme.other", "acme.github"] }))
-                .unwrap();
-        let known = ["acme.github".to_string(), "acme.other".to_string()];
-        apply_prefs(&conn, "p", &known, &patch).unwrap().unwrap();
-        assert_eq!(read(&conn), ["b1", "a1", "a2", "a3"]);
-    }
 
     #[test]
     fn dismissals_persist_across_publishes_and_need_a_live_item() {
@@ -644,75 +596,6 @@ mod tests {
     }
 
     #[test]
-    fn a_permanent_dismissal_outlives_a_trigger_dismissal() {
-        let conn = store();
-        let p = provider();
-        publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap();
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissal"], "item");
-        // A second, narrower dismissal must not weaken it.
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
-        let mut changed = item("a", "assigned");
-        changed.reason = "New comment".into();
-        publish(&conn, "p", &[changed]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-    }
-
-    #[test]
-    fn stale_does_not_count_as_a_new_occurrence() {
-        let conn = store();
-        let p = provider();
-        publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
-        let mut stale = item("a", "assigned");
-        stale.stale = true;
-        publish(&conn, "p", &[stale]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-    }
-
-    #[test]
-    fn routing_metadata_does_not_count_as_a_new_occurrence() {
-        let conn = store();
-        let p = provider();
-        publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
-        let mut relabelled = item("a", "assigned");
-        relabelled.author = Some("octocat".into());
-        relabelled.project = Some("Widgets".into());
-        relabelled.mapping_key = Some("acme/widgets".into());
-        publish(&conn, "p", &[relabelled]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-        // A change to what starting the item would do is a new occurrence.
-        let mut redrafted = item("a", "assigned");
-        redrafted.draft.prompt = "Do other work".into();
-        publish(&conn, "p", &[redrafted]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
-    }
-
-    #[test]
-    fn items_keep_the_published_order_and_a_reorder_keeps_dismissals() {
-        let conn = store();
-        let p = provider();
-        publish(
-            &conn,
-            "p",
-            &[item("urgent-42", "assigned"), item("backlog-1", "assigned")],
-        );
-        assert_eq!(ids(&snap(&conn, "p")), ["urgent-42", "backlog-1"]);
-        assert!(
-            set_dismissed(&conn, "p", &p, "urgent-42", true, DismissScope::Item, None).unwrap()
-        );
-        publish(
-            &conn,
-            "p",
-            &[item("backlog-1", "assigned"), item("urgent-42", "assigned")],
-        );
-        let snapshot = snap(&conn, "p");
-        assert_eq!(ids(&snapshot), ["backlog-1", "urgent-42"]);
-        assert_eq!(snapshot["items"][1]["dismissed"], true);
-    }
-
-    #[test]
     fn a_publication_validated_against_an_older_spec_stays_hidden() {
         let conn = store();
         let new = || {
@@ -745,114 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_publication_keeps_user_state() {
-        let conn = store();
-        let p = provider();
-        for profile in ["p", "q"] {
-            publish(&conn, profile, &[item("a", "assigned")]);
-            set_source(&conn, profile, "acme.github", "quiet", true).unwrap();
-            assert!(
-                set_dismissed(&conn, profile, &p, "a", true, DismissScope::Item, None).unwrap()
-            );
-            for (table, columns, values) in [
-                ("suggestion_checks", "checks_json", "'[]'"),
-                (
-                    "suggestion_fixes",
-                    "label, method",
-                    "'Fix', 'suggestions.fix.k'",
-                ),
-                (
-                    "suggestion_presets",
-                    "criterion, preset_json",
-                    "'assigned', '{}'",
-                ),
-                (
-                    "suggestion_mappings",
-                    "mapping_key, projects_json",
-                    "'k', '[]'",
-                ),
-            ] {
-                conn.execute(
-                    &format!(
-                        "INSERT INTO {table} (profile, provider_id, {columns}) VALUES ('{profile}', 'acme.github', {values})"
-                    ),
-                    [],
-                )
-                .unwrap();
-            }
-        }
-        publish(&conn, "p", &[item("a", "assigned")]);
-        conn.execute(
-            "INSERT INTO suggestion_providers (profile, provider_id, updated_at) VALUES ('p', 'other', 0)",
-            [],
-        )
-        .unwrap();
-
-        forget_publication(&conn, "acme.github").unwrap();
-
-        let count = |table: &str| -> i64 {
-            conn.query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE provider_id = 'acme.github'"),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-        };
-        for table in [
-            "suggestion_providers",
-            "suggestion_items",
-            "suggestion_checks",
-            "suggestion_fixes",
-        ] {
-            assert_eq!(count(table), 0, "{table}");
-        }
-        for table in [
-            "suggestion_sources",
-            "suggestion_dismissals",
-            "suggestion_presets",
-            "suggestion_mappings",
-        ] {
-            assert_eq!(count(table), 2, "{table}");
-        }
-        let other: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM suggestion_providers WHERE provider_id = 'other'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(other, 1);
-        let after = snap(&conn, "p");
-        assert_eq!(after["providers"][0]["status"], "pending");
-        assert!(ids(&after).is_empty());
-        publish(&conn, "p", &[item("a", "assigned")]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-    }
-
-    #[test]
-    fn dismissal_read_searches_dismissals_by_full_key() {
-        let conn = store();
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_DISMISSALS_SQL}"))
-            .unwrap()
-            .query_map(["p"], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let dismissals: Vec<&String> = plan
-            .iter()
-            .filter(|step| step.contains("suggestion_dismissals"))
-            .collect();
-        assert!(
-            !dismissals.is_empty()
-                && dismissals
-                    .iter()
-                    .all(|s| s.starts_with("SEARCH") && s.contains("item_id=?")),
-            "{plan:?}"
-        );
-    }
-
-    #[test]
     fn default_profile_publishes_and_reads_under_the_effective_profile() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(dir.path());
@@ -867,168 +642,5 @@ mod tests {
             assert_eq!(ids(&snap(conn, profile)), ["a"]);
             assert!(ids(&snap(conn, "")).is_empty());
         });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn normalize_mapping_accepts_only_distinct_registered_paths() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-        let scope = projects::ProjectScope::Global;
-        for (name, path) in [("a", &a), ("b", &b)] {
-            std::fs::create_dir(path).unwrap();
-            let path = path.to_string_lossy().into_owned();
-            projects::add("default", scope, Project::new(name, path, scope), false).unwrap();
-        }
-        let registered = projects::load_merged("default").unwrap();
-        let (a, b) = (
-            a.to_string_lossy().into_owned(),
-            b.to_string_lossy().into_owned(),
-        );
-        let norm = |key: &str, paths: &[&str]| {
-            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-            normalize_mapping(key, &paths, &registered)
-        };
-        let registered_path = |p: &str| projects::canonical_key(p);
-        assert_eq!(
-            norm("o/r", &[&b, &a]).unwrap(),
-            [registered_path(&b), registered_path(&a)]
-        );
-        let many: Vec<&str> = vec![a.as_str(); MAX_MAPPING_PROJECTS + 1];
-        let cases = [
-            ("not exactly one", norm("o/r", &["a"])),
-            ("not exactly one", norm("o/r", &["/nowhere"])),
-            ("listed twice", norm("o/r", &[&a, &a])),
-            ("1 to 16", norm("o/r", &[])),
-            ("1 to 16", norm("o/r", &many)),
-            ("must not be empty", norm(" ", &[&a])),
-            ("limited to 256", norm(&"k".repeat(257), &[&a])),
-        ];
-        for (expected, result) in cases {
-            let err = result.unwrap_err();
-            assert!(err.contains(expected), "{expected:?} not in {err:?}");
-        }
-    }
-
-    #[test]
-    fn mappings_are_scoped_ordered_replaced_and_deletable() {
-        let conn = store();
-        let paths = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-        put_mapping(&conn, "p", "acme.github", "o/r", &paths(&["/b", "/a"])).unwrap();
-        put_mapping(&conn, "p", "acme.github", "o/z", &paths(&["/c"])).unwrap();
-        put_mapping(&conn, "p", "gone.provider", "o/r", &paths(&["/d"])).unwrap();
-        put_mapping(&conn, "other", "acme.github", "o/r", &paths(&["/e"])).unwrap();
-        put_mapping(&conn, "p", "acme.github", "o/r", &paths(&["/b", "/c"])).unwrap();
-
-        let listed = list_mappings(&conn, "p").unwrap();
-        let rows = listed["mappings"].as_array().unwrap();
-        let keys: Vec<_> = rows
-            .iter()
-            .map(|m| {
-                (
-                    m["provider_id"].as_str().unwrap(),
-                    m["mapping_key"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                ("acme.github", "o/r"),
-                ("acme.github", "o/z"),
-                ("gone.provider", "o/r")
-            ],
-            "inactive providers stay listed"
-        );
-        assert_eq!(rows[0]["projects"], json!(["/b", "/c"]), "upsert replaces");
-
-        let p = provider();
-        publish(
-            &conn,
-            "p",
-            &[{
-                let mut i = item("a", "assigned");
-                i.mapping_key = Some("o/r".into());
-                i
-            }],
-        );
-        let (_, mapped) = find_item_with_mapping(&conn, "p", &p, "a")
-            .unwrap()
-            .unwrap();
-        assert_eq!(mapped, Some(paths(&["/b", "/c"])));
-        assert!(find_item_with_mapping(&conn, "other", &p, "a")
-            .unwrap()
-            .is_none());
-
-        assert!(delete_mapping(&conn, "p", "gone.provider", "o/r").unwrap());
-        assert!(!delete_mapping(&conn, "p", "gone.provider", "o/r").unwrap());
-        assert_eq!(
-            list_mappings(&conn, "other").unwrap()["mappings"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_stale_item_is_not_a_session_origin() {
-        let conn = store();
-        let mut stale = item("old", "assigned");
-        stale.stale = true;
-        publish(&conn, "p", &[item("live", "assigned"), stale]);
-        let origin = |id: &str| crate::session::SuggestionOrigin {
-            provider_id: "acme.github".into(),
-            id: id.into(),
-            profile: None,
-        };
-        let providers = [provider()];
-        let published = |id: &str| is_published(&conn, "p", &providers, &origin(id)).unwrap();
-        assert!(published("live"));
-        assert!(
-            !published("old"),
-            "prepare refuses it, so a session may not link it"
-        );
-        assert!(!published("never"));
-    }
-
-    #[test]
-    fn started_session_is_the_linked_live_one() {
-        let session = |id: &str| {
-            let mut i = Instance::new(id, "/tmp/x");
-            i.id = id.to_string();
-            i
-        };
-        let mut trashed = session("trashed");
-        trashed.trash();
-        let mut archived = session("archived");
-        archived.archived_at = Some(crate::time::Timestamp::now());
-        let instances = [session("unlinked"), archived, trashed];
-        let link = |item: &str, session: &str| Link {
-            provider_id: "acme.github".to_string(),
-            item_id: item.to_string(),
-            session_id: session.to_string(),
-            started_via: StartedVia::Start(Some("fix it".to_string())),
-        };
-        let links = [
-            link("a", "archived"),
-            link("b", "trashed"),
-            link("c", "gone"),
-        ];
-        let started = started_sessions(&links, &instances);
-        assert_eq!(started.len(), 1);
-        let key = ("acme.github".to_string(), "a".to_string());
-        assert_eq!(started[&key]["id"], "archived");
-        assert_eq!(started[&key]["archived"], true);
-        assert_eq!(started[&key]["started_via"], "start");
-
-        let mut snapshot = json!({ "items": [
-            { "provider_id": "acme.github", "id": "a" },
-            { "provider_id": "acme.github", "id": "b" },
-        ]});
-        attach_started(&mut snapshot, &started);
-        assert_eq!(snapshot["items"][0]["started_session"]["id"], "archived");
-        assert!(snapshot["items"][1].get("started_session").is_none());
     }
 }

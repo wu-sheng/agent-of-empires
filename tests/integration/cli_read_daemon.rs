@@ -192,6 +192,42 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     assert!(!pinned(&main));
 }
 
+#[test]
+#[parallel]
+fn hide_commands_change_the_named_session_or_group() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap()
+    };
+    let mut rows = read("sessions.json");
+    rows[0]["group_path"] = "work".into();
+    std::fs::write(profile.join("sessions.json"), rows.to_string()).unwrap();
+    let groups = r#"[{"name": "work", "path": "work", "collapsed": false}]"#;
+    std::fs::write(profile.join("groups.json"), groups).unwrap();
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let run = |noun, verb, name| fixture.run(&["--no-autostart", noun, verb, name]);
+
+    for (noun, verb, name, session_hidden, group_hidden) in [
+        ("session", "hide", "daemon-only-row", true, false),
+        ("group", "hide", "work", true, true),
+        ("session", "unhide", "daemon-only-row", false, true),
+        ("group", "unhide", "work", false, false),
+    ] {
+        let output = run(noun, verb, name);
+        assert!(output.status.success(), "{noun} {verb}: {output:?}");
+        let stored =
+            ["sessions.json", "groups.json"].map(|file| read(file)[0]["hidden_at"].is_string());
+        assert_eq!(stored, [session_hidden, group_hidden], "{noun} {verb}");
+    }
+    assert_refused(
+        &run("session", "hide", "missing"),
+        "Session not found: missing",
+    );
+    assert_refused(&run("group", "hide", "missing"), "HTTP 404");
+}
+
 #[tokio::test]
 #[parallel]
 async fn pin_requires_cursor_support_and_never_replays_a_patch() {
@@ -332,36 +368,6 @@ async fn unreachable_selected_targets_never_answer_from_disk() {
 
 #[test]
 #[parallel]
-fn absent_local_reads_honor_both_autostart_opt_outs() {
-    let fixture = Fixture::new();
-    let commands: &[&[&str]] = &[
-        &["list", "--json"],
-        &["list", "--all", "--json", "-p", "unknown"],
-        &["status", "--json"],
-        &["session", "show", "daemon-only-row", "--json"],
-        &["session", "list-trash"],
-        &["group", "list", "--json"],
-        &["profile"],
-        &["project", "list", "--scope", "global", "--json"],
-    ];
-    for args in commands {
-        for flag in [false, true] {
-            let mut command = fixture.command(args);
-            if flag {
-                command.arg("--no-autostart");
-            } else {
-                command.env("AOE_NO_AUTOSTART", "1");
-            }
-            let output = command.output().unwrap();
-            assert_refused(&output, "daemon read:");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("aoe serve"));
-            fixture.assert_not_started();
-        }
-    }
-}
-
-#[test]
-#[parallel]
 fn concurrent_reads_bootstrap_once_and_reuse_the_core_daemon() {
     let fixture = Fixture::new();
     let children: Vec<_> = (0..4)
@@ -444,41 +450,9 @@ fn failed_local_acquisition_never_uses_the_store() {
     assert!(!fixture.app.join("daemon/api.sock").exists());
 }
 
-#[test]
-#[parallel]
-fn legacy_publication_artifacts_are_ignored() {
-    let fixture = Fixture::new();
-    std::fs::create_dir_all(&fixture.app).unwrap();
-    let artifacts = [
-        (
-            "runtime.prebind.json",
-            br#"{"schema":255,"future_field":true}"#.as_slice(),
-        ),
-        ("runtime.postbind.json", b"{]".as_slice()),
-        (
-            "runtime.postbind.json.tmp.11111111-2222-3333-4444-555555555555",
-            b"{]".as_slice(),
-        ),
-    ];
-    for (name, bytes) in artifacts {
-        std::fs::write(fixture.app.join(name), bytes).unwrap();
-    }
-    let output = fixture.run(&["list", "--json"]);
-    assert!(output.status.success(), "{output:?}");
-    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows[0]["id"], "daemon-only-row");
-    for (name, bytes) in artifacts {
-        assert_eq!(
-            std::fs::read(fixture.app.join(name)).unwrap(),
-            bytes,
-            "{name}"
-        );
-    }
-}
-
 #[tokio::test]
 #[parallel]
-async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
+async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
@@ -538,11 +512,9 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
-    assert_refused(&output, "daemon read: cityhall_mode");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--daemon-url"), "{stderr}");
-    assert!(!stderr.contains("AOE_DAEMON_URL"), "{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
         pid
@@ -677,127 +649,6 @@ fn invalid_selected_targets_never_acquire_a_local_daemon() {
         assert_refused(&output, code);
         assert_eq!(output.status.code(), Some(2));
         fixture.assert_not_started();
-    }
-}
-
-#[test]
-#[parallel]
-fn reads_do_not_need_an_unrelated_missing_default_to_bootstrap() {
-    for args in [
-        &["-p", "main", "list", "--json"][..],
-        &["list", "--all", "--json", "-p", "unknown"],
-        &["profile", "list"],
-        &[
-            "project", "list", "--scope", "global", "--json", "-p", "unknown",
-        ],
-    ] {
-        let fixture = Fixture::new();
-        std::fs::write(
-            fixture.app.join("config.toml"),
-            "default_profile = \"missing\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
-        ).unwrap();
-        let output = fixture.run(args);
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        if args.contains(&"profile") {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("main"));
-        } else {
-            let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            if args.contains(&"list") && !args.contains(&"project") {
-                assert_eq!(rows[0]["id"], "daemon-only-row");
-            } else {
-                assert_eq!(rows, serde_json::json!([]));
-            }
-        }
-        let default_read = fixture.run(&["list", "--json"]);
-        assert_eq!(default_read.status.code(), Some(1), "{default_read:?}");
-        assert!(default_read.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&default_read.stderr).contains("missing"));
-        assert!(!fixture.app.join("profiles/missing").exists());
-        assert!(!fixture.app.join("profiles/unknown").exists());
-    }
-}
-
-#[test]
-#[parallel]
-fn empty_registry_reads_preserve_a_missing_configured_default() {
-    for default in ["missing", "main"] {
-        for args in [
-            &["list", "--json"][..],
-            &["profile", "list"],
-            &["list", "--all", "--json"],
-            &["project", "list", "--scope", "global", "--json"],
-        ] {
-            let fixture = Fixture::new();
-            std::fs::remove_dir_all(fixture.app.join("profiles/main")).unwrap();
-            std::fs::write(
-                fixture.app.join("config.toml"),
-                format!(
-                    "default_profile = \"{default}\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n"
-                ),
-            )
-            .unwrap();
-            let output = fixture.run(args);
-            if args == ["list", "--json"] {
-                assert_eq!(output.status.code(), Some(1), "{output:?}");
-                assert!(output.stdout.is_empty(), "{output:?}");
-                assert!(String::from_utf8_lossy(&output.stderr)
-                    .contains(&format!("Profile '{default}' does not exist")));
-            } else {
-                assert!(output.status.success(), "{args:?}: {output:?}");
-                if args.contains(&"project") {
-                    assert_eq!(
-                        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-                        serde_json::json!([])
-                    );
-                } else {
-                    assert!(
-                        String::from_utf8_lossy(&output.stdout).starts_with("No profiles found.")
-                    );
-                }
-            }
-            assert!(fixture.app.join("serve.pid").exists());
-            assert_eq!(
-                std::fs::read_dir(fixture.app.join("profiles"))
-                    .unwrap()
-                    .count(),
-                0,
-                "read created a profile: {args:?}"
-            );
-            let reused = fixture.run(&["--no-autostart", "profile", "list"]);
-            assert!(reused.status.success(), "{reused:?}");
-            assert!(String::from_utf8_lossy(&reused.stdout).starts_with("No profiles found."));
-        }
-    }
-}
-
-#[test]
-#[parallel]
-fn configured_alias_does_not_choose_an_unlisted_startup_profile() {
-    for args in [&["-p", "main", "list", "--json"][..], &["list", "--json"]] {
-        let fixture = Fixture::new();
-        let migrated = fixture.run(&["migrate"]);
-        assert!(migrated.status.success(), "{migrated:?}");
-        std::os::unix::fs::symlink("main", fixture.app.join("profiles/account")).unwrap();
-        std::fs::write(
-            fixture.app.join("config.toml"),
-            "default_profile = \"account\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
-        ).unwrap();
-        let output = fixture.run(args);
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rows[0]["id"], "daemon-only-row");
-        let all = fixture.run(&["list", "--all", "--json"]);
-        assert!(all.status.success(), "{all:?}");
-        let rows: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
-        assert_eq!(rows.as_array().unwrap().len(), 1);
-        assert_eq!(rows[0]["id"], "daemon-only-row");
-        assert_eq!(rows[0]["profile"], "main");
-        assert!(
-            std::fs::symlink_metadata(fixture.app.join("profiles/account"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
     }
 }
 

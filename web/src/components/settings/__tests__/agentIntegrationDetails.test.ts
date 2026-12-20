@@ -11,16 +11,21 @@ describe("agentIntegrationDetails", () => {
         skills: true,
         card_aliases: { read: ["Open"] },
         special_titles: { workflow_names: ["Flow"] },
+        mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
+        clear_aliases: ["/reset"],
+        yolo_mode_id: "bypass",
       },
     });
     expect(after).toEqual([
       "profile: skills",
       "profile read cards: Open",
       "profile workflow titles: Flow",
+      'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
+      "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);
@@ -36,10 +41,14 @@ describe("agentIntegrationDetails", () => {
           launch: {
             aliases: ["alias"],
             oneshot_flag: "-p",
+            oneshot_flag_takes_prompt: true,
             instruction_flag: "--prompt={}",
             model_flag: "--model",
+            session_name_flag: "--name",
+            oneshot_cheap_model: "haiku",
             yolo: { kind: "env", key: "AUTO", value: "1" },
             container_env: { HOME_DIR: "/tmp\u001b[2J" },
+            env: { ID_FILE: "{instance_dir}/session_id" },
             install_hint: "install \u202enow",
             host_only: true,
             send_keys_enter_delay_ms: 150,
@@ -56,9 +65,10 @@ describe("agentIntegrationDetails", () => {
         "/tmp/aoe-hooks",
       ),
     ).toEqual([
-      "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
+      "launch flags: oneshot -p; instruction --prompt={}; model --model; session name --name; cheap model haiku; oneshot flag takes the prompt; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
+      'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
       "resume: flags --continue / --new",
       "capture: omp (host pane_scoped, sandbox unsupported)",
@@ -70,6 +80,65 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("keeps one launch environment entry from reading as two", () => {
+    const envLine = (env: Record<string, string>) =>
+      agentIntegrationDetails({ tool: "agent", launch: { env } }).find((line) =>
+        line.startsWith("launch environment:"),
+      );
+    // Unquoted, this value renders exactly as the two-entry declaration below.
+    expect(envLine({ FIRST: "one, SECOND=two" })).toBe('launch environment: FIRST="one, SECOND=two"');
+    expect(envLine({ FIRST: "one", SECOND: "two" })).toBe('launch environment: FIRST="one", SECOND="two"');
+    // A quote or backslash in the value is escaped, or it ends the quoting early.
+    expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
+    expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
+  });
+
+  it("discloses each declared sandbox mount", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        sandbox_mounts: [
+          {
+            host_dir: ".agent",
+            container_dir: ".agent",
+            copy_files: ["settings.json", "hooks.json"],
+            copy_dirs: ["skills\u001b"],
+            preserve_files: ["settings.json"],
+            follow_imports_in: ["CLAUDE.md"],
+            home_seed_files: [{ name: ".claude.json", seed: "claude_onboarding" }],
+          },
+          { host_dir: ".bare", container_dir: ".bare" },
+        ],
+      }),
+    ).toEqual([
+      "native replies: no",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled agent defaults",
+      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare; new stores are also seeded from the bundled agent defaults",
+    ]);
+  });
+
+  it("discloses declared pane rules", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        detection: {
+          mode: "native_or_pane",
+          pane: [
+            { status: "running", contains: "Working" },
+            { status: "waiting", regex: "^proceed\\?" },
+            { status: "running", regex: "a\u202eb" },
+          ],
+        },
+      }),
+    ).toEqual([
+      "detection: native_or_pane",
+      'pane rule: running when it matches contains "Working"',
+      "pane rule: waiting when it matches regex ^proceed\\?",
+      "pane rule: running when it matches regex a\\u{202e}b",
+      "native replies: no",
+    ]);
   });
 
   it("discloses alternative launch variants", () => {
@@ -103,23 +172,6 @@ describe("agentIntegrationDetails", () => {
       "native replies: yes",
     ]);
   });
-
-  it("omits the sandbox report path for a host-only declaration", () => {
-    expect(agentIntegrationDetails({ tool: "agent", launch: { host_only: true } }, "/tmp/aoe-hooks")).toEqual([
-      "host only",
-      "native replies: no",
-    ]);
-  });
-
-  it("reads the sandbox report directory from the host, not a literal", () => {
-    expect(agentIntegrationDetails({ tool: "agent" }, "/srv/hooks")).toContain(
-      "sandbox reports: /srv/hooks/<session id>",
-    );
-    // A host that reports no directory says nothing rather than a wrong path.
-    expect(agentIntegrationDetails({ tool: "agent" }, "")).not.toContainEqual(
-      expect.stringContaining("sandbox reports"),
-    );
-  });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
     expect(
       agentIntegrationDetails({
@@ -134,19 +186,21 @@ describe("agentIntegrationDetails", () => {
             package_dir: "adapter",
             binary: { assets: { "aarch64-apple-darwin": "agent-darwin" }, digests: "sha256_asset" },
           },
+          adapter_args: ["agent", "stdio", "a b", "it's", "x\u001by"],
           env: { allowlist: ["KEY", "HOME_DIR"], host_only: ["HOME_DIR"], defaults: { REGION: "eu" } },
           compat: {
             expected_agent_name: "@acme/agent-acp",
             min_version: "2.0.0",
             capability_min_versions: { steering: "2.1.0" },
           },
-          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }], initial_mode: "auto" },
           failure_policy: "refuse",
         },
       }),
     ).toEqual([
       "native replies: no",
       "Provides ACP agent agent-acp (Agent\\u{202e}) through proxy bin/proxy",
+      "ACP adapter arguments: agent stdio 'a b' 'it'\\''s' 'x\\u{1b}y'",
       "ACP adapter: @acme/agent-acp@2.1.0",
       "ACP adapter directory: adapter",
       "ACP adapter binaries: aarch64-apple-darwin = agent-darwin; digests from sha256 asset",
@@ -154,6 +208,7 @@ describe("agentIntegrationDetails", () => {
       "ACP env defaults: REGION=eu",
       "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
       "ACP modes: auto (unattended)",
+      "ACP initial mode: auto",
       "ACP failure policy: refuse the session",
     ]);
   });

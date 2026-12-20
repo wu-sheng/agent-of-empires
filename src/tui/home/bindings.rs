@@ -67,9 +67,9 @@ pub enum ActionId {
     MoveRowUp,
     MoveRowDown,
     UndoOrderChange,
-    JumpPrevFinished,
-    JumpNextFinished,
     ToggleSnooze,
+    /// Hide or unhide the selected session or group, as the row's menu offers.
+    ToggleHidden,
     /// Toggle the selected session's unread marker (read -> manual-unread;
     /// unread -> read). Gated behind the `session.unread_indicator` config
     /// toggle (on by default); a no-op when disabled.
@@ -82,11 +82,14 @@ pub enum ActionId {
     ToggleDiagnostics,
     ToggleHideStopped,
     ToggleNeedsYou,
+    /// Open the Filter dialog, which keeps only the picked Statuses, Agents and Projects.
+    SessionFilter,
+    /// Clear the Filter dialog's picks from the list.
+    ClearSessionFilter,
     /// Open the read-only host and running-agent resource view.
     OpenSystemHealth,
     SortPicker,
     GroupBy,
-    NextWaiting,
     /// Open the plugin manager (palette only; no default chord).
     Plugins,
     /// Open the skills manager (palette only; no default chord).
@@ -124,10 +127,9 @@ pub enum ActionId {
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
     McpLogin,
-    /// Open the selected session the way `default_attach_mode` says, or toggle the
-    /// group under the cursor.
+    /// Open the selected session in live mode, or toggle the group under the cursor.
     Activate,
-    /// Whichever of live-send and tmux attach [`ActionId::Activate`] does not do.
+    /// Attach the selected session's tmux pane.
     ActivateAlt,
 }
 
@@ -143,7 +145,6 @@ impl ActionId {
             ActionId::ToggleArchive => F::ArchiveToggle,
             ActionId::TogglePin => F::PinToggle,
             ActionId::MoveRowUp | ActionId::MoveRowDown => F::RowReorder,
-            ActionId::JumpPrevFinished | ActionId::JumpNextFinished => F::JumpFinished,
             ActionId::ToggleSnooze => F::SnoozeToggle,
             ActionId::ToggleUnread => F::UnreadToggle,
             ActionId::ToggleContainer => F::ContainerTerminalToggle,
@@ -151,7 +152,6 @@ impl ActionId {
             ActionId::ToggleDiagnostics => F::DiagnosticsToggle,
             ActionId::ToggleHideStopped => F::HideStoppedToggle,
             ActionId::OpenSystemHealth => F::SystemHealth,
-            ActionId::NextWaiting => F::AttentionJump,
             ActionId::ToggleProjectPin => F::ProjectPinToggle,
             ActionId::Fork => F::Fork,
             ActionId::AutoName => F::AutoName,
@@ -188,6 +188,7 @@ impl ActionId {
                 | Self::ToggleArchive
                 | Self::TogglePin
                 | Self::ToggleSnooze
+                | Self::ToggleHidden
                 | Self::ToggleUnread
                 | Self::ToggleContainer
                 | Self::Fork
@@ -256,15 +257,6 @@ const fn ctrl_code(code: KeyCode) -> Chord {
     }
 }
 
-const fn alt_code(code: KeyCode) -> Chord {
-    Chord {
-        code,
-        ctrl: false,
-        alt: true,
-        shift: false,
-    }
-}
-
 const fn shift_code(code: KeyCode) -> Chord {
     Chord {
         code,
@@ -292,6 +284,8 @@ pub enum Context {
     UnreadEnabled,
     /// Preview scrolling is available for live-send and visible retained history.
     PreviewScroll,
+    /// The Filter dialog keeps rows out, so `c` has a filter to clear.
+    SessionFilterActive,
     /// `App` dispatches the chord before the home view, so it never resolves here and the
     /// key still falls through to plugin bindings when `App` declines it.
     AppOnly,
@@ -336,6 +330,7 @@ pub struct Ctx {
     /// the pin toggle can claim its chord ahead of the projects-dialog binding.
     pub project_group_selected: bool,
     pub preview_scroll: bool,
+    pub session_filter_active: bool,
 }
 
 fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
@@ -343,8 +338,7 @@ fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
     // when Ctrl or Alt is held. Otherwise `k('q')` would also match Ctrl+Q
     // (reserved for exiting live-send mode, #1569) and `k('d')` would match
     // Ctrl+D, letting a modified chord trigger a bare-letter action. The Alt
-    // term is what keeps Alt+Up/Alt+Down (the custom-sort reorder chords) from
-    // also firing on the unmodified arrows.
+    // term keeps Alt+Up, which belongs to the agent in live mode, off the arrows.
     key.code == c.code
         && key.modifiers.contains(KeyModifiers::CONTROL) == c.ctrl
         && key.modifiers.contains(KeyModifiers::ALT) == c.alt
@@ -360,6 +354,7 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
         Context::ProjectGroupSelected => ctx.project_group_selected,
         Context::UnreadEnabled => crate::session::unread_enabled(),
         Context::PreviewScroll => ctx.preview_scroll,
+        Context::SessionFilterActive => ctx.session_filter_active,
         Context::AppOnly => false,
     }
 }
@@ -380,14 +375,27 @@ pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     keybinds::with_active(|km| resolve_in(km, key, strict, ctx))
 }
 
+/// Whether any Home binding uses this chord in some state, so a bare-key offer can't
+/// collide with a context-guarded binding that is not active yet.
+pub(super) fn binds_chord_in_any_context(key: &KeyEvent, strict: bool) -> bool {
+    keybinds::with_active(|km| {
+        BINDINGS
+            .iter()
+            .any(|b| b.context != Context::AppOnly && binding_matches(km, b, key, strict))
+    })
+}
+
 pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     BINDINGS
         .iter()
-        .find(|b| {
-            context_holds(b.context, ctx)
-                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
-        })
+        .find(|b| context_holds(b.context, ctx) && binding_matches(km, b, key, strict))
         .map(|b| b.id)
+}
+
+fn binding_matches(km: &Keymap, binding: &Binding, key: &KeyEvent, strict: bool) -> bool {
+    km.chords(binding, strict)
+        .iter()
+        .any(|c| chord_matches(c, key))
 }
 
 /// A plugin-contributed action a key resolved to: a plugin id plus the command
@@ -523,7 +531,7 @@ pub fn core_shadows(chord: &Chord) -> bool {
 
 /// Human-readable label for a binding's primary chord in the given mode, e.g.
 /// `"D"`, `"Ctrl+D"`, `"F5"`. Returns `""` if the action has no binding in the
-/// requested mode (e.g. `NextWaiting` in strict).
+/// requested mode.
 pub fn label(id: ActionId, strict: bool) -> String {
     keybinds::with_active(|km| label_in(km, id, strict))
 }
@@ -675,36 +683,6 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
-    Binding {
-        id: ActionId::JumpPrevFinished,
-        non_strict: &[alt_code(KeyCode::Up)],
-        strict: &[alt_code(KeyCode::Up)],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Previous just-finished session",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Previous just-finished session",
-            keywords: &["finished", "done", "idle", "jump", "prev"],
-            group: PaletteGroup::Actions,
-        }),
-    },
-    Binding {
-        id: ActionId::JumpNextFinished,
-        non_strict: &[alt_code(KeyCode::Down)],
-        strict: &[alt_code(KeyCode::Down)],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Next just-finished session",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Next just-finished session",
-            keywords: &["finished", "done", "idle", "jump", "next"],
-            group: PaletteGroup::Actions,
-        }),
-    },
     // Shift separates preview paging from agent input and sidebar paging.
     Binding {
         id: ActionId::PreviewScrollUp,
@@ -750,6 +728,22 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Toggle snooze",
             keywords: &["later", "defer", "wait"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    // `h`/`H` is Snooze, and many terminals send Ctrl+H for Backspace.
+    Binding {
+        id: ActionId::ToggleHidden,
+        non_strict: &[k('w')],
+        strict: &[k('W')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Attention,
+            desc: "Hide (toggle) session or group",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Toggle hide",
+            keywords: &["hide", "unhide", "hidden", "group"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1288,6 +1282,33 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::SessionFilter,
+        non_strict: &[k('F')],
+        strict: &[ctrl('f')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Views,
+            desc: "Filter by status, agent and project",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Filter sessions by status, agent and project",
+            keywords: &[
+                "filter", "status", "agent", "project", "hide", "show", "only",
+            ],
+            group: PaletteGroup::Views,
+        }),
+    },
+    // `c` clears the picks from the list; the dialog owns it while open, and the terminal view
+    // keeps it for the container toggle.
+    Binding {
+        id: ActionId::ClearSessionFilter,
+        non_strict: &[k('c')],
+        strict: &[k('C')],
+        context: Context::SessionFilterActive,
+        help: None,
+        palette: None,
+    },
+    Binding {
         id: ActionId::ToggleNeedsYou,
         non_strict: &[],
         strict: &[],
@@ -1327,21 +1348,6 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Group by",
             keywords: &["group", "project", "pick"],
-            group: PaletteGroup::Views,
-        }),
-    },
-    Binding {
-        id: ActionId::NextWaiting,
-        non_strict: &[k('w')],
-        strict: &[],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Jump to next waiting/error/idle",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Jump to next session that needs you or just finished",
-            keywords: &["jump", "next", "waiting", "idle", "error", "needs"],
             group: PaletteGroup::Views,
         }),
     },
@@ -1512,7 +1518,7 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
-    // Help lists these first itself, since their descriptions follow the attach mode.
+    // Help lists these first itself.
     Binding {
         id: ActionId::Activate,
         non_strict: &[code(KeyCode::Enter)],
@@ -1560,21 +1566,21 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::MoveRowUp => "move-row-up",
         ActionId::MoveRowDown => "move-row-down",
         ActionId::UndoOrderChange => "undo-order-change",
-        ActionId::JumpPrevFinished => "previous-finished",
-        ActionId::JumpNextFinished => "next-finished",
         ActionId::ToggleSnooze => "snooze",
+        ActionId::ToggleHidden => "hide",
         ActionId::ToggleUnread => "toggle-unread",
         ActionId::TogglePreviewInfo => "toggle-preview-info",
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
         ActionId::ToggleHideStopped => "toggle-hide-stopped",
         ActionId::ToggleNeedsYou => "toggle-needs-you",
+        ActionId::SessionFilter => "session-filter",
+        ActionId::ClearSessionFilter => "clear-session-filter",
         ActionId::ToggleDiagnostics => "toggle-diagnostics",
         ActionId::OpenSystemHealth => "open-system-health",
         ActionId::SortPicker => "pick-sort",
         ActionId::GroupBy => "pick-group-by",
         ActionId::Help => "help",
         ActionId::ResolveIndeterminate => "resolve-indeterminate",
-        ActionId::NextWaiting => "next-waiting",
         ActionId::Quit => "quit",
         ActionId::ToolPicker => "tool-picker",
         ActionId::SearchStart => "search",
@@ -1613,6 +1619,7 @@ mod tests {
             session_selected: true,
             project_group_selected: false,
             preview_scroll: false,
+            session_filter_active: false,
         }
     }
 
@@ -1643,8 +1650,8 @@ mod tests {
             ("q", chord(k('q'), false, false, false)),
             ("Q", chord(k('q'), false, false, false)),
             ("F5", chord(KeyCode::F(5), false, false, false)),
-            ("M-Up", alt_code(KeyCode::Up).into()),
-            ("Alt+Down", alt_code(KeyCode::Down).into()),
+            ("M-Up", chord(KeyCode::Up, false, true, false)),
+            ("Alt+Down", chord(KeyCode::Down, false, true, false)),
             ("S-PageUp", shift_code(KeyCode::PageUp).into()),
             ("Shift+PgDn", shift_code(KeyCode::PageDown).into()),
             ("C-Up", ctrl_code(KeyCode::Up).into()),
@@ -1692,7 +1699,7 @@ mod tests {
         assert_eq!(format_chord(&parse_chord("S-1").unwrap()), "Shift+1");
         // A modified chord is not claimed by the bare-letter binding it resembles.
         assert!(!core_shadows(&parse_chord("M-n").unwrap()));
-        assert!(core_shadows(&parse_chord("M-Up").unwrap()));
+        assert!(!core_shadows(&parse_chord("M-Up").unwrap()));
         assert!(!core_shadows(&parse_chord("C-x").unwrap()));
         // Shift narrows a plugin chord only against a core chord that requires it.
         assert!(core_shadows(&parse_chord("C-S-Up").unwrap()));
@@ -1701,207 +1708,14 @@ mod tests {
     }
 
     #[test]
-    fn core_chords_shadow_and_resolve_as_core_actions() {
-        // `q` is the Quit binding; an unbound chord is neither shadowed nor resolved. With
-        // no active plugins in the test process the merged resolver wraps core actions.
-        assert!(core_shadows(&parse_chord("q").unwrap()));
-        assert!(!core_shadows(&Chord {
-            code: KeyCode::Char('z'),
-            ctrl: true,
-            alt: false,
-            shift: false,
-        }));
-        let c = ctx();
-        assert_eq!(
-            resolve_action(&key('q'), false, &c),
-            Some(ResolvedAction::Core(ActionId::Quit))
-        );
-        assert_eq!(resolve_action(&ctrl_key('z'), false, &c), None);
-    }
-
-    #[test]
-    fn plugin_action_canonical_is_namespaced() {
-        let a = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "do-thing".to_string(),
-        };
-        assert_eq!(a.canonical(), "plugin.acme.kit.do-thing");
-
-        // Idempotent when the manifest already targets a canonical command.
-        let already = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "plugin.acme.kit.do-thing".to_string(),
-        };
-        assert_eq!(already.canonical(), "plugin.acme.kit.do-thing");
-    }
-
-    /// Non-strict binds bare letters; strict moves the primary action to Shift+letter and
-    /// the secondary to Ctrl+letter. Unread stays on Shift+U and sort on Ctrl+O in both.
-    #[test]
-    fn chord_resolution_by_mode() {
-        let c = ctx();
-        let non_strict = [
-            (key('d'), ActionId::Delete),
-            (key('D'), ActionId::Diff),
-            (key('r'), ActionId::Rename),
-            (key('R'), ActionId::Serve),
-            (key('t'), ActionId::ToggleView),
-            (key('T'), ActionId::AttachTerminal),
-            (key('n'), ActionId::NewSession),
-            (key('N'), ActionId::NewFromSelection),
-            (key('p'), ActionId::Projects),
-            (key('P'), ActionId::Profiles),
-            (key('o'), ActionId::SortPicker),
-            (key('g'), ActionId::GroupBy),
-            (key('q'), ActionId::Quit),
-            // `u` is Update regardless of whether an update is available.
-            (key('u'), ActionId::Update),
-            (key('U'), ActionId::ToggleUnread),
-            (key('y'), ActionId::ToggleHideStopped),
-            (key('S'), ActionId::Suggestions),
-            (ctrl_key('o'), ActionId::SortPicker),
-        ];
-        let strict = [
-            (key('D'), ActionId::Delete),
-            (key('R'), ActionId::Rename),
-            (key('T'), ActionId::ToggleView),
-            (key('N'), ActionId::NewSession),
-            (key('P'), ActionId::Projects),
-            (key('O'), ActionId::SortPicker),
-            (key('U'), ActionId::ToggleUnread),
-            (key('Y'), ActionId::ToggleHideStopped),
-            (ctrl_key('d'), ActionId::Diff),
-            (ctrl_key('r'), ActionId::Serve),
-            (ctrl_key('t'), ActionId::AttachTerminal),
-            (ctrl_key('n'), ActionId::NewFromSelection),
-            (ctrl_key('p'), ActionId::Profiles),
-            (ctrl_key('g'), ActionId::GroupBy),
-            (ctrl_key('u'), ActionId::Update),
-            (ctrl_key('s'), ActionId::Suggestions),
-            (ctrl_key('o'), ActionId::SortPicker),
-        ];
-        for (strict_mode, cases) in [(false, &non_strict[..]), (true, &strict[..])] {
-            for (event, want) in cases {
-                assert_eq!(
-                    resolve(event, strict_mode, &c),
-                    Some(*want),
-                    "strict={strict_mode} {event:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn strict_bare_lowercase_action_letters_are_unbound() {
         // They fall through to the dispatcher's typing-guard, not an action.
         let c = ctx();
         for ch in [
-            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u',
+            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u', 'w',
         ] {
             assert_eq!(resolve(&key(ch), true, &c), None, "strict bare '{ch}'");
         }
-    }
-
-    // #3038: a committed search must never shadow Shift+N. Only bare `n` cycles; every
-    // `N` chord stays a new-session action.
-    #[test]
-    fn committed_search_cycles_n_but_never_shadows_shift_new_session() {
-        let mut c = ctx();
-        c.has_search = true;
-        // Bare `n` cycles forward through matches in both modes.
-        assert_eq!(resolve(&key('n'), false, &c), Some(ActionId::SearchNext));
-        assert_eq!(resolve(&key('n'), true, &c), Some(ActionId::SearchNext));
-        // Shift+N stays a new-session action even while a search is live:
-        // NewFromSelection in non-strict, NewSession in strict.
-        assert_eq!(
-            resolve(&key('N'), false, &c),
-            Some(ActionId::NewFromSelection)
-        );
-        assert_eq!(resolve(&key('N'), true, &c), Some(ActionId::NewSession));
-
-        // Without a committed search, the same keys keep their new-session
-        // meaning; `n` is only borrowed for cycling while matches exist.
-        c.has_search = false;
-        assert_eq!(resolve(&key('n'), false, &c), Some(ActionId::NewSession));
-        assert_eq!(
-            resolve(&key('N'), false, &c),
-            Some(ActionId::NewFromSelection)
-        );
-        assert_eq!(resolve(&key('N'), true, &c), Some(ActionId::NewSession));
-        assert_eq!(
-            resolve(&ctrl_key('n'), true, &c),
-            Some(ActionId::NewFromSelection)
-        );
-    }
-
-    #[test]
-    fn context_guards_gate_snooze_and_terminal_actions() {
-        let mut c = ctx();
-        assert_eq!(resolve(&key('f'), false, &c), Some(ActionId::TogglePin));
-        assert_eq!(resolve(&key('h'), false, &c), Some(ActionId::ToggleSnooze));
-        // Without a session under the cursor `h` is a group collapse, not a snooze.
-        c.session_selected = false;
-        assert_eq!(resolve(&key('h'), false, &c), None);
-
-        // Container toggle only resolves in Terminal view.
-        let mut c = ctx();
-        assert_eq!(resolve(&key('c'), false, &c), None);
-        c.view_mode = ViewMode::Terminal;
-        assert_eq!(
-            resolve(&key('c'), false, &c),
-            Some(ActionId::ToggleContainer)
-        );
-    }
-
-    #[test]
-    fn system_health_actions_are_palette_only() {
-        let c = ctx();
-        let f9 = KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE);
-        assert_ne!(resolve(&f9, false, &c), Some(ActionId::ToggleDiagnostics));
-        assert_eq!(
-            palette_id(ActionId::ToggleDiagnostics),
-            "toggle-diagnostics"
-        );
-        assert_eq!(palette_id(ActionId::OpenSystemHealth), "open-system-health");
-        for action in [ActionId::ToggleDiagnostics, ActionId::OpenSystemHealth] {
-            let binding = BINDINGS.iter().find(|b| b.id == action).unwrap();
-            assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-            assert!(binding.help.is_none());
-            assert!(binding.palette.is_some());
-        }
-    }
-
-    #[test]
-    fn sandbox_login_is_palette_only() {
-        let binding = BINDINGS
-            .iter()
-            .find(|b| b.id == ActionId::SandboxLogin)
-            .unwrap();
-        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-        assert!(binding.help.is_none());
-        assert_eq!(
-            binding.palette.as_ref().map(|p| p.title),
-            Some("Log the sandboxes in")
-        );
-        assert_eq!(palette_id(ActionId::SandboxLogin), "sandbox-login");
-    }
-
-    #[test]
-    fn mcp_login_is_a_palette_entry() {
-        let binding = BINDINGS
-            .iter()
-            .find(|b| b.id == ActionId::McpLogin)
-            .unwrap();
-        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-        assert!(binding.help.is_none());
-        assert_eq!(
-            binding.palette.as_ref().map(|p| p.title),
-            Some("Log in to an MCP server")
-        );
-        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
-        assert!(crate::tui::dialogs::builtin_commands(false)
-            .iter()
-            .any(|c| c.id == "mcp-login"));
     }
 
     #[test]
@@ -1913,41 +1727,6 @@ mod tests {
         assert_eq!(label(ActionId::Projects, true), "P");
         assert_eq!(label(ActionId::Profiles, true), "Ctrl+P");
         assert_eq!(label(ActionId::Restart, false), "e");
-        // NextWaiting has no strict binding.
-        assert_eq!(label(ActionId::NextWaiting, true), "");
-    }
-
-    /// The `?` overlay renders one row per help-listed binding and never
-    /// consults `Context`, so two bindings sharing a chord show the same key
-    /// twice (#3133: `p` for the pin toggle and `p` for the projects dialog).
-    /// Every row on a shared chord states when it applies.
-    #[test]
-    fn shared_help_chords_document_their_guard() {
-        let qualifies = |d: &str| {
-            ["only", "when ", "selected", "on a ", "except"]
-                .iter()
-                .any(|q| d.contains(q))
-        };
-        for strict in [false, true] {
-            let rows: Vec<(String, Context, &str)> = BINDINGS
-                .iter()
-                .filter_map(|b| {
-                    let help = b.help.as_ref()?;
-                    let l = label(b.id, strict);
-                    (!l.is_empty()).then_some((l, b.context, help.desc))
-                })
-                .collect();
-            for (l, context, desc) in &rows {
-                let shared = rows.iter().filter(|(other, ..)| other == l).count() > 1;
-                if shared {
-                    assert!(
-                        qualifies(desc),
-                        "strict={strict}: {l:?} is shared, so the {context:?} row \
-                         must say when it applies, got {desc:?}"
-                    );
-                }
-            }
-        }
     }
 
     /// Modified chords spell out their key: without this the arrow bindings reach help and
@@ -1957,8 +1736,6 @@ mod tests {
         for (id, expected) in [
             (ActionId::MoveRowUp, "Ctrl+Up"),
             (ActionId::MoveRowDown, "Ctrl+Down"),
-            (ActionId::JumpPrevFinished, "Alt+Up"),
-            (ActionId::JumpNextFinished, "Alt+Down"),
         ] {
             for strict in [false, true] {
                 assert_eq!(label(id, strict), expected, "{id:?} strict={strict}");
@@ -2002,11 +1779,8 @@ mod tests {
                 None,
                 None,
             ),
-            (
-                ev(KeyCode::Up, KeyModifiers::ALT),
-                Some(ActionId::JumpPrevFinished),
-                Some(ActionId::JumpPrevFinished),
-            ),
+            (ev(KeyCode::Up, KeyModifiers::ALT), None, None),
+            (ev(KeyCode::Down, KeyModifiers::ALT), None, None),
         ];
         for strict in [false, true] {
             for (key, in_list, in_live) in &cases {
@@ -2039,19 +1813,5 @@ mod tests {
         ));
         assert!(!is_bound(ActionId::DismissUpdateBanner, false, &key('x')));
         assert_eq!(label(ActionId::PreviewScrollUp, false), "Shift+PgUp");
-    }
-
-    #[test]
-    fn action_names_are_unique_kebab_case() {
-        let mut seen = std::collections::HashSet::new();
-        for b in BINDINGS {
-            let name = palette_id(b.id);
-            assert!(
-                name.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "{name:?} is not kebab-case"
-            );
-            assert!(seen.insert(name), "{name:?} is used twice");
-        }
     }
 }

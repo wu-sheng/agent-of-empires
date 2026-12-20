@@ -47,6 +47,16 @@ pub struct AgentIntegrationContribution {
     /// Requires API 37 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp: Option<AcpDeclaration>,
+    /// Requires API 46: the companion extension files AoE installs into the
+    /// agent's own config directory, and only after the user asks for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<AgentExtensionDeclaration>,
+    /// Requires API 55: the config directories the sandbox seeds into its store
+    /// for this agent. Honoured only when a reserved-namespace plugin takes over
+    /// a bundled tool, whose fallback rows it must match on `host_dir` and
+    /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_mounts: Vec<AgentSandboxMount>,
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
@@ -67,6 +77,9 @@ pub struct AcpDeclaration {
     pub proxy: AcpProxy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AcpAdapter>,
+    /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_args: Vec<String>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,11 +170,15 @@ pub struct AcpCompat {
 pub struct AcpProfile {
     #[serde(default)]
     pub modes: Vec<AcpMode>,
+    /// The declared mode a plugin session is created in when its request sets no `mode_id`.
+    /// Requires API 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_mode: Option<String>,
 }
 
 impl AcpProfile {
     fn is_empty(&self) -> bool {
-        self.modes.is_empty()
+        self.modes.is_empty() && self.initial_mode.is_none()
     }
 }
 
@@ -196,6 +213,8 @@ pub const AGENT_HOOK_EVENTS: &[&str] = &[
     "BeforeTool",
     "BeforeAgent",
     "AfterAgent",
+    "PreInvocation",
+    "PostInvocation",
 ];
 
 pub const AGENT_HOOK_EVENTS_MAX: usize = 32;
@@ -208,6 +227,11 @@ pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
+pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
+pub const AGENT_PROFILE_ALIASES_MAX: usize = 8;
+/// Bytes in a reset or compact alias, its leading `/` included.
+pub const AGENT_PROFILE_ALIAS_MAX: usize = 32;
+pub const AGENT_PROFILE_MODE_ID_MAX: usize = 64;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -222,12 +246,37 @@ pub struct AgentProfileDeclaration {
     pub skills: bool,
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title, such as `": "` in `aoe: send`.
+    pub mcp_title_separator: Option<String>,
     pub card_aliases: AgentCardAliasesDeclaration,
     pub special_titles: AgentSpecialTitlesDeclaration,
     /// Matched in the browser, so it must also avoid nested quantifiers.
     pub memory_path_regex: Option<String>,
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<AgentFreeTextOptionsDeclaration>,
+    /// Slash commands that reset the conversation. This field and the four after it require
+    /// API 57 and `acp`, and apply only while a core or featured plugin's ACP agent runs the
+    /// session; an empty list or `None` keeps the core value.
+    pub clear_aliases: Vec<String>,
+    /// Slash commands that compact the conversation.
+    pub compact_aliases: Vec<String>,
+    /// A clear alias opens a fresh ACP session instead of reaching the agent as a prompt.
+    pub clear_requires_driven_reset: Option<bool>,
+    /// The ACP mode id that bypasses every permission prompt; always classed `Unattended`.
+    pub yolo_mode_id: Option<String>,
+    /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
+    pub legacy_mode_fallback: Option<bool>,
+}
+
+impl AgentProfileDeclaration {
+    /// Whether any field the host executes with is declared.
+    pub fn declares_execution(&self) -> bool {
+        !self.clear_aliases.is_empty()
+            || !self.compact_aliases.is_empty()
+            || self.clear_requires_driven_reset.is_some()
+            || self.yolo_mode_id.is_some()
+            || self.legacy_mode_fallback.is_some()
+    }
 }
 
 /// Options that ask for typed text, sent to Clients so they can recognise one on screen.
@@ -278,6 +327,10 @@ pub struct AgentHooksDeclaration {
 #[serde(rename_all = "snake_case")]
 pub enum AgentHookFormat {
     JsonSettings,
+    /// AoE's own top-level `aoe` group of `<event>` lists. An event with a `matcher` holds
+    /// `{ matcher, hooks: [...] }` entries, one without holds the commands directly. Every command
+    /// prints `{}`, for an agent that reads hook stdout as JSON.
+    JsonNamedGroups,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +347,8 @@ pub enum AgentHookStatus {
 pub enum AgentHookIdentityField {
     SessionId,
     ConversationIdOrSessionId,
+    /// `rootConversationId` only, which a subagent's hook sets to its top-level conversation.
+    RootConversationId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,6 +372,8 @@ pub struct AgentHookEventDeclaration {
 pub enum AgentTrustLocation {
     /// The agent's config directory, else the home directory.
     ConfigDirOrHome,
+    /// The home directory, where `file` may name folders.
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,16 +391,17 @@ pub enum AgentTrustValue {
     String(String),
 }
 
-/// One leaf written into a JSON file, such as `/projects/{path}/hasTrustDialogAccepted`.
+/// One leaf written into a JSON file, such as `/projects/{path}/hasTrustDialogAccepted`, or the
+/// project path appended to a list, such as `/trustedWorkspaces/-`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTrustDeclaration {
-    /// A single file name inside the location.
+    /// A single file name inside the location; with [`AgentTrustLocation::Home`], a relative path.
     pub file: String,
     pub location: AgentTrustLocation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir_env_var: Option<String>,
-    /// Absolute pointer with exactly one `{path}` segment that receives the project path as one key.
+    /// See [`TrustPointer`].
     pub pointer: String,
     pub value: AgentTrustValue,
     pub sandbox: AgentTrustSandbox,
@@ -401,13 +459,42 @@ impl AgentIntegrationContribution {
             self.container_config_dir(trust.config_dir_env_var.as_deref(), "/root".to_string());
         Some(format!("{dir}/{}", trust.file))
     }
+
+    /// Whether the declared hooks and trust files are one path, or one lies below the
+    /// other: in a sandbox, or on the host for a [`AgentTrustLocation::Home`] trust file,
+    /// which no variable moves away from the default hooks path. Neither can be a directory.
+    pub fn hooks_and_trust_overlap(&self) -> bool {
+        let overlap = |a: &str, b: &str| {
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            a.starts_with(b) || b.starts_with(a)
+        };
+        let (Some(hooks), Some(trust)) = (&self.hooks, &self.trust) else {
+            return false;
+        };
+        (trust.location == AgentTrustLocation::Home
+            && overlap(&hooks.settings_rel_path, &trust.file))
+            || self
+                .container_hooks_file()
+                .zip(self.container_trust_file())
+                .is_some_and(|(hooks, trust)| overlap(&hooks, &trust))
+    }
 }
 
-/// The pointer's segments, or `None` unless it is a valid trust pointer.
-pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
+/// Where a trust pointer puts the project path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustPointer<'a> {
+    /// The segments down to the leaf. The one `{path}` segment receives the project path as a key.
+    Leaf(Vec<&'a str>),
+    /// The segments of a list the project path is appended to, from a pointer ending in `/-`,
+    /// JSON Pointer's end of a list.
+    Append(Vec<&'a str>),
+}
+
+/// The pointer's shape, or `None` unless it is a valid trust pointer.
+pub fn parse_trust_pointer(pointer: &str) -> Option<TrustPointer<'_>> {
     let rest = pointer.strip_prefix('/')?;
     let segments: Vec<&str> = rest.split('/').collect();
-    let valid = segments.len() <= AGENT_TRUST_POINTER_SEGMENTS_MAX
+    let well_formed = segments.len() <= AGENT_TRUST_POINTER_SEGMENTS_MAX
         && segments.iter().all(|segment| {
             !segment.is_empty()
                 && segment.len() <= AGENT_HOOK_STRING_MAX
@@ -417,13 +504,19 @@ pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
         })
         && segments
             .iter()
-            .filter(|segment| **segment == "{path}")
-            .count()
-            == 1
-        && segments
-            .iter()
             .all(|segment| segment.parse::<usize>().is_err());
-    valid.then_some(segments)
+    if !well_formed {
+        return None;
+    }
+    let paths = segments
+        .iter()
+        .filter(|segment| **segment == "{path}")
+        .count();
+    match (paths, segments.split_last()) {
+        (1, _) => Some(TrustPointer::Leaf(segments)),
+        (0, Some((&"-", list))) if !list.is_empty() => Some(TrustPointer::Append(list.to_vec())),
+        _ => None,
+    }
 }
 
 /// Session-id capture owned by the plugin worker.
@@ -438,7 +531,7 @@ pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
 pub struct AgentSessionIdDeclaration {
     /// Worker RPC that will return `{ session_id, generation }` per poll.
     pub method: String,
-    /// Worker RPC that will return the launch wrapper and the tmux env it publishes.
+    /// Reserved: accepted and validated, never called by a launch (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_method: Option<String>,
     /// Deadline for one future call. A timeout means no capture for that poll.
@@ -460,14 +553,32 @@ pub struct AgentLaunchDeclaration {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oneshot_flag: Option<String>,
+    /// Requires API 48: `oneshot_flag` takes the prompt as its value, so the host
+    /// puts the prompt right after it and a model after the prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oneshot_flag_takes_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yolo: Option<AgentYoloDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction_flag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
+    /// Requires API 52: flag naming the agent's own session at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name_flag: Option<String>,
+    /// Requires API 52: model alias for cheap one-shot calls such as titles.
+    /// Needs `model_flag` and `oneshot_flag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oneshot_cheap_model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
+    /// Environment this provider's launch adds on the host and in a container.
+    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]: another name fails
+    /// validation at install, and one whose value no launch can resolve refuses
+    /// that launch. `container_env` is applied after this one, so in a sandbox
+    /// it wins a shared key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     #[serde(default)]
@@ -557,18 +668,164 @@ pub struct AgentCaptureDeclaration {
     pub backend: AgentCaptureBackend,
     pub host: AgentCaptureContext,
     pub sandbox: AgentCaptureContext,
+    /// The host mints the conversation id and passes it through `resume.new_session`.
+    /// Requires API 62, `resume = flag_pair` and `backend = "extension_sidecar"`. The host
+    /// mints only where the context in use (`sandbox` in a sandboxed session, else `host`)
+    /// is `pane_scoped`; `unsupported` mints nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preassign: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDetectionDeclaration {
     pub mode: AgentDetectionMode,
+    /// Pane rules the host applies when no report describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<Vec<AgentPaneRuleDeclaration>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDetectionMode {
+    /// The integration owns status: no report means `Unknown`.
     NativeOnly,
+    /// A report decides status when it describes the session, otherwise the
+    /// declared pane rules do.
+    NativeOrPane,
+}
+
+impl AgentDetectionMode {
+    pub fn reads_pane(self) -> bool {
+        matches!(self, Self::NativeOrPane)
+    }
+}
+
+/// An agent-side extension the plugin ships and AoE installs on request.
+///
+/// The files run inside the agent process, so AoE treats them as the plugin's
+/// own: it writes them only into the agent's config directory, records what it
+/// wrote, replaces and removes only those files, and leaves any file it did not
+/// install untouched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionDeclaration {
+    /// The agent's config directory under the home directory, such as `.omp/agent`.
+    pub config_dir: String,
+    /// Environment variable that relocates `config_dir` on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env_var: Option<String>,
+    pub files: Vec<AgentExtensionFileDeclaration>,
+}
+
+/// One file, shipped in the plugin tree and written under the agent's config directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionFileDeclaration {
+    /// Plugin-relative path of the file AoE copies.
+    pub source: String,
+    /// Path under the agent's config directory the file is written to.
+    pub target: String,
+}
+
+/// One agent config directory the sandbox mounts from a seeded store.
+/// Credentials are not declarable: files and directories are plain relative names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSandboxMount {
+    /// Directory under the host home, such as `.claude`.
+    pub host_dir: String,
+    /// Directory under `/root` in the container; the row's unique key.
+    pub container_dir: String,
+    /// A `launch.container_env` key whose value must be `/root/<container_dir>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env_var: Option<String>,
+    /// Files refreshed from the host on each launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_files: Vec<String>,
+    /// Directories seeded only while individually absent in the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_dirs: Vec<String>,
+    /// Subset of `copy_files` that is not overwritten once present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_files: Vec<String>,
+    /// Guarded native-state globs relative to the mount; `*` is the only wildcard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_state: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_process_markers: Vec<String>,
+    /// Files whose imports are followed, such as `CLAUDE.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_imports_in: Vec<String>,
+    /// The agent retains native resume when any of its rows sets this.
+    #[serde(default)]
+    pub retains_native_resume: bool,
+    /// Files written into the container home from a named host seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_seed_files: Vec<AgentHomeSeedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentHomeSeedFile {
+    /// A plain file name in the container home; it must be the seed's own name.
+    pub name: String,
+    pub seed: HomeSeed,
+}
+
+/// Seeds the host owns. A plugin names one; it never supplies the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeSeed {
+    ClaudeOnboarding,
+    GithubCredentialGitconfig,
+}
+
+impl HomeSeed {
+    /// The only file name the seed may be written to.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::ClaudeOnboarding => ".claude.json",
+            Self::GithubCredentialGitconfig => ".sandbox-gitconfig",
+        }
+    }
+}
+
+pub const AGENT_SANDBOX_MOUNTS_MAX: usize = 4;
+pub const AGENT_SANDBOX_LIST_MAX: usize = 32;
+
+pub const AGENT_EXTENSION_FILES_MAX: usize = 16;
+pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
+
+/// One declared pane rule, matched against the whole ANSI-stripped capture in
+/// declaration order. The first match wins; no match reads `idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPaneRuleDeclaration {
+    pub status: AgentIntegrationStatus,
+    /// Case-insensitive substring of the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// Rust regex syntax, matched against the pane as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+}
+
+impl AgentPaneRuleDeclaration {
+    /// The one matcher a rule carries, or a reason it carries none.
+    pub fn matcher(&self) -> Result<PaneRuleMatcher<'_>, &'static str> {
+        match (&self.contains, &self.regex) {
+            (Some(contains), None) => Ok(PaneRuleMatcher::Contains(contains)),
+            (None, Some(regex)) => Ok(PaneRuleMatcher::Regex(regex)),
+            (Some(_), Some(_)) => Err("must set exactly one of contains or regex"),
+            (None, None) => Err("must set contains or regex"),
+        }
+    }
+}
+
+pub enum PaneRuleMatcher<'a> {
+    Contains(&'a str),
+    Regex(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -845,9 +1102,81 @@ pub(crate) fn valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The closed set of variables a launch declaration interpolates into
+/// [`AgentLaunchDeclaration::env`].
+///
+/// Values a provider needs at launch that a literal declaration cannot state
+/// come from here instead of from a worker call, so a launch has no plugin
+/// round trip to time out. Install rejects any other name, and a name in this
+/// set whose value cannot be resolved refuses that launch rather than starting
+/// the agent unwrapped.
+pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
+    ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
+
+/// The diagnostic names the rejected placeholder as well as the template, both
+/// escaped: the name comes from the manifest unchecked, and this text reaches
+/// install errors and the consent preview, so a control or format character in
+/// it must not be printed raw.
+fn unknown_launch_variable(name: &str, template: &str) -> String {
+    format!(
+        "unknown launch template variable {name:?} in {template:?}; expected one of {}",
+        LAUNCH_ENV_VARIABLES.join(", ")
+    )
+}
+
+/// Calls `visit` with each literal run and each `{name}` of `template`, in order.
+/// A name outside [`LAUNCH_ENV_VARIABLES`] or an unclosed `{` is an error.
+fn walk_launch_template(
+    template: &str,
+    mut visit: impl FnMut(Result<&str, &str>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        visit(Ok(&rest[..open]))?;
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("unclosed `{{` in launch template {template:?}"));
+        };
+        let name = &after_open[..close];
+        if !LAUNCH_ENV_VARIABLES.contains(&name) {
+            return Err(unknown_launch_variable(name, template));
+        }
+        visit(Err(name))?;
+        rest = &after_open[close + 1..];
+    }
+    visit(Ok(rest))
+}
+
+/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
+/// validation. A manifest carrying any other name is rejected at install rather
+/// than left for a launch to resolve.
+pub fn validate_launch_template(template: &str) -> Result<(), String> {
+    walk_launch_template(template, |_| Ok(()))
+}
+
+/// Expands `template` with the value `resolve` returns for each name. A name
+/// `resolve` has no value for fails the render, so a launch is refused rather
+/// than started with the placeholder text.
+pub fn render_launch_template(
+    template: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    walk_launch_template(template, |piece| {
+        match piece {
+            Ok(text) => out.push_str(text),
+            Err(name) => out.push_str(&resolve(name).ok_or_else(|| {
+                format!("launch template variable {name:?} cannot be resolved for this launch")
+            })?),
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix};
+    use super::{direct_launch_words, launch_prefix, render_launch_template};
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -931,10 +1260,24 @@ mod tests {
     }
 
     #[test]
-    fn launch_prefix_accepts_tabs_and_repeated_spaces_between_words() {
+    fn launch_template_renders_known_names_and_refuses_the_rest() {
+        let resolve = |name: &str| (name != "instance_dir").then(|| format!("<{name}>"));
         assert_eq!(
-            launch_prefix("PATH=/opt/agents/bin\tacmebot  --flag"),
-            Some((vec!["PATH=/opt/agents/bin", "acmebot"], 1))
+            render_launch_template("{cwd}:{home}/{instance_id}-{launch_id}{{", resolve),
+            Err(
+                "unclosed `{` in launch template \"{cwd}:{home}/{instance_id}-{launch_id}{{\""
+                    .into()
+            )
         );
+        assert_eq!(
+            render_launch_template("{cwd}:{home}/{instance_id}-{launch_id} x", resolve).as_deref(),
+            Ok("<cwd>:<home>/<instance_id>-<launch_id> x")
+        );
+        assert!(render_launch_template("{instance_dir}", resolve)
+            .unwrap_err()
+            .contains("cannot be resolved"));
+        assert!(render_launch_template("{other}", resolve)
+            .unwrap_err()
+            .contains("unknown launch template variable"));
     }
 }

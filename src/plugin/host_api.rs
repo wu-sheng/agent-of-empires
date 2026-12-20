@@ -10,9 +10,12 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::events::{self, Order, Schema, SeqBound};
+use crate::plugin::phone_push::{PhonePush, PhonePushes, PushTarget};
 use crate::plugin::protocol::codes;
 use crate::plugin::suggestions;
-use crate::plugin::ui_state::{NotifyTarget, Tone, UiError, UiSnapshot, UiStore};
+use crate::plugin::ui_state::{
+    check_notification_text, NotifyTarget, Tone, UiError, UiSnapshot, UiStore,
+};
 use crate::session::Storage;
 
 /// File name of the plugin database under the app directory.
@@ -21,7 +24,7 @@ pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 const CAP_WORKER: &str = "runtime.worker";
 pub(crate) const CAP_SESSION_READ: &str = "session.read";
 const CAP_SESSION_WRITE: &str = "session.write";
-const CAP_NOTIFICATIONS: &str = "notifications";
+pub const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
 const CAP_BROWSER_OPEN: &str = "browser_open";
 
@@ -47,6 +50,9 @@ pub struct HostApiState {
     /// alone. A publish sweeps every kind, so a wake lost to a slow receiver
     /// only delays one kind to the next publish.
     auto_start_wakes: tokio::sync::broadcast::Sender<(String, String)>,
+    phone_pushes: PhonePushes,
+    /// Where launch failures are recorded; absent in reduced hosts.
+    pub(crate) start_errors: Option<std::sync::Arc<crate::acp::control_cache::ControlStateCache>>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
@@ -86,7 +92,21 @@ impl HostApiState {
             publishes: Mutex::new(HashMap::new()),
             published: tokio::sync::Notify::new(),
             auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
+            phone_pushes: PhonePushes::new(),
+            start_errors: None,
         })
+    }
+
+    /// Why a session in `status` failed to start; only an `Error` session has one.
+    pub(crate) fn start_error(
+        &self,
+        session_id: &str,
+        status: crate::session::Status,
+    ) -> Option<crate::acp::control_cache::StartError> {
+        if status != crate::session::Status::Error {
+            return None;
+        }
+        self.start_errors.as_ref()?.start_error(session_id)
     }
 
     pub(crate) fn mark_refreshing(&self, provider_id: &str) {
@@ -129,6 +149,10 @@ impl HostApiState {
         self.auto_start_wakes.subscribe()
     }
 
+    pub(crate) fn phone_pushes(&self) -> tokio::sync::broadcast::Receiver<PhonePush> {
+        self.phone_pushes.subscribe()
+    }
+
     pub(crate) async fn wait_published(&self) {
         self.published.notified().await;
     }
@@ -157,14 +181,14 @@ impl HostApiState {
     }
 
     /// The profile key suggestions are stored and read under.
-    pub(crate) fn suggestions_profile(&self) -> String {
+    pub fn suggestions_profile(&self) -> String {
         crate::session::config::effective_profile(&self.profile)
     }
 
     /// Run `f` on the plugin database with the profile key suggestions are
     /// stored and read under. The key is resolved before the shared lock is
     /// taken, and `f` must stay a short query: every worker RPC waits behind it.
-    pub(crate) fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
+    pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
         let profile = self.suggestions_profile();
         let conn = self.events.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn, &profile)
@@ -219,7 +243,7 @@ impl HostApiState {
     }
 
     /// Publishes session-scoped UI entries as one live worker generation of the plugin would.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn set_ui_entries_for_test(
         &self,
         plugin_id: &str,
@@ -259,7 +283,7 @@ pub struct PluginRpcContext {
 }
 
 impl PluginRpcContext {
-    pub(crate) fn require(&self, capability: &str) -> Result<(), DispatchError> {
+    pub fn require(&self, capability: &str) -> Result<(), DispatchError> {
         if self.granted_capabilities.iter().any(|c| c == capability) {
             Ok(())
         } else {
@@ -278,7 +302,7 @@ impl PluginRpcContext {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DispatchError {
     pub code: i64,
     pub message: String,
@@ -286,14 +310,14 @@ pub struct DispatchError {
 }
 
 impl DispatchError {
-    pub(crate) fn invalid_params(msg: impl Into<String>) -> Self {
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INVALID_PARAMS,
             message: msg.into(),
             data: None,
         }
     }
-    pub(crate) fn internal(msg: impl Into<String>) -> Self {
+    pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INTERNAL_ERROR,
             message: msg.into(),
@@ -308,7 +332,7 @@ impl DispatchError {
         }
     }
 
-    pub(crate) fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
+    pub fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -761,14 +785,20 @@ fn sessions_list(state: &HostApiState, params: &Value) -> Result<Value, Dispatch
                 || (exclude.snoozed && i.is_snoozed())
                 || (exclude.trashed && i.is_trashed()))
         })
-        .map(session_summary)
+        .map(|i| {
+            let mut row = session_summary(i);
+            if let Some(error) = state.start_error(&i.id, i.status) {
+                row["error"] = json!(error);
+            }
+            row
+        })
         .collect();
     Ok(json!({ "sessions": sessions }))
 }
 
 /// Per-session summary shared by `sessions.list` and any plugin event that
 /// describes a session, so the two payloads cannot drift.
-pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
+pub fn session_summary(i: &crate::session::Instance) -> Value {
     let mut row = json!({
         "id": i.id,
         "title": i.title,
@@ -797,6 +827,17 @@ pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
             "main_repo_path": w.main_repo_path,
             "managed_by_aoe": w.managed_by_aoe,
         });
+    }
+    // The suggestion this Session was started from. `source_url` is what the item
+    // pointed at, stamped by the host when it claimed the link, so a provider can
+    // recognise its own item and bind the thing the Session is about (a pull
+    // request, an issue) without guessing from the checkout's branch.
+    if let Some(s) = &i.suggestion {
+        let mut origin = json!({ "provider_id": s.provider_id, "id": s.id });
+        if let Some(url) = s.source_url.as_deref().filter(|u| !u.is_empty()) {
+            origin["source_url"] = json!(url);
+        }
+        row["suggestion"] = origin;
     }
     row
 }
@@ -1128,12 +1169,69 @@ fn ui_notify(
         Some(v) => serde_json::from_value::<Tone>(v.clone())
             .map_err(|_| DispatchError::invalid_params(format!("unknown tone {v}")))?,
     };
-    let link = notify_link_path(ctx, params.get("link"))?.map(NotifyTarget::Link);
-    let seq = state
-        .ui
-        .notify(&ctx.plugin_id, tone, title, body, session_id, link)
-        .map_err(ui_dispatch_error)?;
-    Ok(json!({ "seq": seq }))
+    let toast = match params.get("toast") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| DispatchError::invalid_params("toast must be a boolean"))?,
+    };
+    let link = notify_link_path(ctx, params.get("link"))?;
+    let push = push_tag(params.get("push"))?.map(|tag| {
+        let target = match (&link, &session_id) {
+            (Some(path), _) => PushTarget::Page(path.clone()),
+            (None, Some(id)) => PushTarget::Session(id.clone()),
+            (None, None) => PushTarget::Dashboard,
+        };
+        PhonePush {
+            toast,
+            ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+        }
+    });
+    let mut reply = if toast {
+        let seq = state
+            .ui
+            .notify(
+                &ctx.plugin_id,
+                tone,
+                title,
+                body,
+                session_id,
+                link.map(NotifyTarget::Link),
+            )
+            .map_err(ui_dispatch_error)?;
+        json!({ "seq": seq })
+    } else if push.is_some() {
+        check_notification_text(&title, body.as_deref()).map_err(ui_dispatch_error)?;
+        json!({})
+    } else {
+        return Err(DispatchError::invalid_params(
+            "toast = false needs a push, or the message reaches nobody",
+        ));
+    };
+    if let Some(push) = push {
+        // This call may have outlived its worker, which must not reach a phone any more.
+        if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
+            return Err(ui_dispatch_error(UiError::StaleWorker));
+        }
+        let queued = state.phone_pushes.request(push);
+        reply["push"] = json!(if queued { "queued" } else { "rate_limited" });
+    }
+    Ok(reply)
+}
+
+/// The `tag` of a notification's `push` `{ tag }`: what the notification is about.
+fn push_tag(push: Option<&Value>) -> Result<Option<&str>, DispatchError> {
+    let push = match push {
+        None | Some(Value::Null) => return Ok(None),
+        Some(push) => push,
+    };
+    let tag = str_param(push, "tag")?;
+    if !aoe_plugin_api::deep_link_value_ok(tag) {
+        return Err(DispatchError::invalid_params(
+            "push tag must be 1 to 128 characters of letters, digits, - _ . ~",
+        ));
+    }
+    Ok(Some(tag))
 }
 
 /// The dashboard path for a notification `link` `{ page, value }`: an opted-in page of the plugin.
@@ -1220,48 +1318,6 @@ mod tests {
     }
 
     #[test]
-    fn projects_list_is_capability_gated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let err = dispatch(
-            &state(tmp.path()),
-            &ctx(&[CAP_WORKER]),
-            "projects.list",
-            &json!({}),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, codes::FORBIDDEN);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn projects_list_returns_registered_name_and_path() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        crate::session::projects::add(
-            "default",
-            crate::session::projects::ProjectScope::Global,
-            crate::session::projects::Project::new(
-                "target",
-                "/tmp/project-target",
-                crate::session::projects::ProjectScope::Global,
-            ),
-            false,
-        )
-        .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let result = dispatch(
-            &state(tmp.path()),
-            &ctx(&[CAP_SESSION_READ]),
-            "projects.list",
-            &json!({}),
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            json!({ "projects": [{ "name": "target", "path": "/tmp/project-target" }] })
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn projects_list_merges_profile_projects_over_global() {
         use crate::session::projects::{add, Project, ProjectScope};
@@ -1311,20 +1367,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_publish_ends_a_refresh_even_in_the_same_second() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = state(tmp.path());
-        state.record_publish("a");
-        state.mark_refreshing("a");
-        assert!(
-            state.refreshing_providers().contains("a"),
-            "earlier publish"
-        );
-        state.record_publish("a");
-        assert!(state.refreshing_providers().is_empty(), "next publish");
-    }
-
     fn provider_ctx(generation: u64) -> PluginRpcContext {
         PluginRpcContext {
             ui_generation: generation,
@@ -1349,7 +1391,7 @@ mod tests {
     #[serial_test::serial]
     fn a_worker_launched_under_an_older_spec_cannot_publish_or_report() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let generation = state.begin_ui_generation("acme.gh");
@@ -1387,7 +1429,7 @@ mod tests {
     #[serial_test::serial]
     fn an_error_report_ends_the_refresh() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let worker = provider_ctx(state.begin_ui_generation("acme.gh"));
@@ -1667,21 +1709,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn session_summary_reports_unread_only_while_the_indicator_is_enabled() {
-        let mut inst = crate::session::Instance::new("t", "/tmp/plugin-host-test");
-        let unread = |inst: &crate::session::Instance| session_summary(inst)["unread"].clone();
-
-        crate::session::set_unread_enabled(true);
-        assert_eq!(unread(&inst), json!(false));
-        inst.mark_unread();
-        assert_eq!(unread(&inst), json!(true));
-        crate::session::set_unread_enabled(false);
-        assert_eq!(unread(&inst), json!(false));
-        crate::session::set_unread_enabled(true);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn session_meta_is_namespaced_and_sessions_list_honors_dormancy() {
         use crate::session::{Instance, Storage};
 
@@ -1703,6 +1730,7 @@ mod tests {
         let snoozed_id = seed("future-snooze", &|i| i.snoozed_until = Some(now + hour));
         let woken_id = seed("past-snooze", &|i| i.snoozed_until = Some(now - hour));
         let trashed_id = seed("trashed", &|i| i.trashed_at = Some(now));
+        let failed_id = seed("failed", &|i| i.status = crate::session::Status::Error);
         let multi_id = seed("multi", &|i| {
             let repo = |name: &str| crate::session::WorkspaceRepo {
                 name: name.into(),
@@ -1740,8 +1768,13 @@ mod tests {
             })
             .unwrap();
 
-        let state =
+        let mut state =
             HostApiState::open(&tmp.path().join("plugin_events.db"), "default", 100).unwrap();
+        let start_errors = std::sync::Arc::new(crate::acp::control_cache::ControlStateCache::new());
+        for id in [&failed_id, &active_id] {
+            start_errors.record_start_error(id, &crate::acp::Event::startup_error("boom"));
+        }
+        state.start_errors = Some(start_errors);
         let writer = ctx(&[CAP_SESSION_READ, CAP_SESSION_WRITE]);
         let meta = |c: &PluginRpcContext, method: &str, extra: Value| {
             let mut params = json!({"session_id": active_id, "key": "k"});
@@ -1820,6 +1853,11 @@ mod tests {
         assert_eq!(entry(&all, &active_id)["trashed"], json!(false));
 
         let plain = entry(&all, &active_id);
+        assert!(plain.get("error").is_none(), "only an Error row has one");
+        assert_eq!(
+            entry(&all, &failed_id)["error"],
+            json!({ "kind": "startup_failed", "message": "boom" })
+        );
         assert_eq!(plain["unread"], json!(false));
         assert_eq!(plain["workspace_repos"], json!([]));
         assert!(plain.get("worktree").is_none());
@@ -2054,6 +2092,129 @@ mod tests {
             assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
         }
         assert_eq!(state.ui_snapshot().notifications.len(), 1);
+    }
+
+    #[test]
+    fn ui_notify_push_hands_the_sender_a_namespaced_notification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let mut c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Page, "desk");
+        c.deep_link_pages.insert("desk".to_string());
+        let mut sent = state.phone_pushes();
+        let notify = |extra: Value| {
+            let mut params = json!({"title": "Ship it?", "body": "Two checks are red."});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            dispatch(&state, &c, "ui.notify", &params)
+        };
+
+        let plain = notify(json!({})).unwrap();
+        assert_eq!(plain.get("push"), None);
+        assert!(sent.try_recv().is_err(), "a plain message stays in aoe");
+
+        let page = PushTarget::Page("/plugins/acme.worker/desk?link=c-1".to_string());
+        let session = PushTarget::Session("s1".to_string());
+        let link = json!({"page": "desk", "value": "c-1"});
+        for (mut params, target) in [
+            (json!({"link": link, "session_id": "s1"}), page),
+            (json!({"session_id": "s1"}), session),
+            (json!({}), PushTarget::Dashboard),
+        ] {
+            params["push"] = json!({"tag": "session-s1"});
+            assert_eq!(notify(params).unwrap()["push"], json!("queued"));
+            let push = sent.try_recv().unwrap();
+            assert_eq!(push.tag, "plugin:acme.worker:session-s1");
+            assert_eq!(
+                (push.title.as_str(), push.body.as_str()),
+                ("Ship it?", "Two checks are red.")
+            );
+            assert_eq!(push.target, target);
+        }
+
+        let shown = state.ui_snapshot().notifications.len();
+        for bad in [
+            json!(true),
+            json!({}),
+            json!({"tag": ""}),
+            json!({"tag": "a b"}),
+        ] {
+            let err = notify(json!({"push": bad.clone()})).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        assert_eq!(state.ui_snapshot().notifications.len(), shown);
+
+        let mut last = json!(null);
+        for _ in 0..20 {
+            last = notify(json!({"push": {"tag": "t"}})).unwrap();
+        }
+        assert_eq!(last["push"], json!("rate_limited"));
+        assert_eq!(
+            state.ui_snapshot().notifications.last().unwrap().seq,
+            last["seq"].as_u64().unwrap(),
+            "over the cap the message still shows in aoe"
+        );
+    }
+
+    #[test]
+    fn ui_notify_without_a_toast_only_reaches_the_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let notify = |params: Value| dispatch(&state, &c, "ui.notify", &params);
+        let push = json!({"tag": "c-1"});
+
+        for (params, toast) in [
+            (json!({"title": "Ship it?", "push": push}), true),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": true}),
+                true,
+            ),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": false}),
+                false,
+            ),
+        ] {
+            let before = state.ui_snapshot().notifications.len();
+            let reply = notify(params.clone()).unwrap();
+            assert_eq!(reply["push"], json!("queued"), "{params}");
+            assert_eq!(reply.get("seq").is_some(), toast, "{params}");
+            let shown = state.ui_snapshot().notifications.len() - before;
+            assert_eq!(shown, usize::from(toast), "{params}");
+            assert_eq!(sent.try_recv().unwrap().toast, toast, "{params}");
+        }
+
+        for bad in [
+            json!({"title": "Ship it?", "toast": false}),
+            json!({"title": "Ship it?", "push": push, "toast": "no"}),
+            json!({"title": "", "push": push, "toast": false}),
+        ] {
+            let err = notify(bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+            assert!(sent.try_recv().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_retired_worker_sends_nothing_to_a_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let worker = || ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let params = json!({"title": "Ship it?", "push": {"tag": "c-1"}});
+
+        let mut refused = |late: &PluginRpcContext| {
+            let err = dispatch(&state, late, "ui.notify", &params).unwrap_err();
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert!(sent.try_recv().is_err());
+        };
+
+        let (replaced, current) = (worker(), worker());
+        refused(&replaced);
+        state.clear_ui("acme.worker", current.ui_generation);
+        refused(&current);
     }
 
     #[test]

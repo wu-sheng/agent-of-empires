@@ -10,11 +10,15 @@ impl HomeView {
     }
 
     pub fn request_plugin_ui_refresh(&mut self) {
-        self.plugin_ui.request_refresh(!self.instances.is_empty());
+        self.plugin_ui.request_refresh();
     }
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
-        self.plugin_ui.apply_pending()
+        let changed = self.plugin_ui.apply_pending();
+        if changed {
+            self.refresh_projection_presentation();
+        }
+        changed
     }
 
     /// Request a system-health sample in the background while either health
@@ -213,7 +217,7 @@ impl HomeView {
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
     /// interaction granted. The footer no longer says so, so e2e tests read it from a file.
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     pub(in crate::tui) fn runtime_settled(&self) -> bool {
         self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
             && self.daemon_attention().is_none()
@@ -573,6 +577,7 @@ impl HomeView {
             .into_iter()
             .map(|(name, rows)| (name, Self::build_instances_map(rows)))
             .collect();
+        let mut suggestion_names = Vec::new();
         for row in &snapshot.contents.sessions {
             if self
                 .active_profile
@@ -616,6 +621,15 @@ impl HomeView {
                     })?
             };
             instance.title.clone_from(&row.title);
+            if let Some(suggestion) = row.suggestion.as_ref() {
+                instance.suggestion = Some(crate::session::SuggestionOrigin {
+                    provider_id: suggestion.provider_id.clone(),
+                    id: suggestion.id.clone(),
+                    profile: suggestion.profile.clone(),
+                    source_url: suggestion.source_url.clone(),
+                });
+                suggestion_names.push((row.id.clone(), suggestion.provider_name.clone()));
+            }
             instance.project_path.clone_from(&row.project_path);
             instance.source_profile.clone_from(&row.profile);
             instance.group_path.clone_from(&row.group_path);
@@ -651,6 +665,7 @@ impl HomeView {
                 Some(error) => instance.last_error.set(error),
                 None => instance.last_error.clear(),
             }
+            instance.last_error_evidence = row.last_error_evidence;
             instance.pane_dead_observed = row.pane_dead_observed;
             if let Some(status) = Status::from_api_str(&row.status) {
                 instance.status = status;
@@ -665,6 +680,7 @@ impl HomeView {
                 (row.archived_at.as_deref(), &mut instance.archived_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
+                (row.hidden_at.as_deref(), &mut instance.hidden_at),
                 (
                     row.last_accessed_at.as_deref(),
                     &mut instance.last_accessed_at,
@@ -680,7 +696,16 @@ impl HomeView {
             ] {
                 *current = raw.map(crate::time::Timestamp::parse_rfc3339).transpose()?;
             }
+            let last_idle_at = row
+                .last_idle_at
+                .as_deref()
+                .map(crate::time::Timestamp::parse_rfc3339)
+                .transpose()?;
+            instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
+        }
+        for (id, name) in suggestion_names {
+            self.suggestion_provider_names.insert(id, name);
         }
         if let Some(stub) = self
             .creating_stub_id
@@ -710,6 +735,13 @@ impl HomeView {
             );
         }
         // No displayed row, approval or selection changes before every read and parse succeeds.
+        self.one_letter_profile_tags = super::render::distinct_profile_initials(
+            snapshot
+                .contents
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str()),
+        );
         self.instances = next;
         self.group_trees = trees;
         self.storages.extend(opened_storages);
@@ -896,6 +928,8 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.structured_subagents
+                                    .retain(|id, _| ids.contains(id.as_str()));
                                 // Every profile's rows, not just the shown ones: a draft
                                 // goes only with its row.
                                 let live: std::collections::HashSet<_> = snapshot
@@ -924,8 +958,12 @@ impl HomeView {
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
+                                if !profile_was_missing && self.active_profile_missing() {
+                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                }
                                 snapshot_applied = true;
                                 self.enforce_trash_read_only();
                             }
@@ -1014,12 +1052,14 @@ impl HomeView {
         };
         let mut changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
+            || instance.last_error_evidence != row.last_error_evidence
             || instance.pane_dead_observed != row.pane_dead_observed;
         instance.status = status;
         match row.last_error.as_deref() {
             Some(error) => instance.last_error.set(error),
             None => instance.last_error.clear(),
         }
+        instance.last_error_evidence = row.last_error_evidence;
         instance.pane_dead_observed = row.pane_dead_observed;
         if row.view != crate::session::View::Structured
             || row.archived_at.is_some()
@@ -1031,6 +1071,19 @@ impl HomeView {
             self.structured_pending_approvals
                 .insert(row.id.clone(), row.pending_approvals.clone());
             changed = true;
+        }
+        if row.view != crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.subagents.is_empty()
+        {
+            changed |= self.structured_subagents.remove(&row.id).is_some();
+        } else {
+            let entry = (row.subagents.clone(), row.subagents_total);
+            if self.structured_subagents.get(&row.id) != Some(&entry) {
+                self.structured_subagents.insert(row.id.clone(), entry);
+                changed = true;
+            }
         }
         changed
     }

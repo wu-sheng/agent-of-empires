@@ -142,9 +142,22 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
         .route(
             "/api/sessions/{id}/mcp-access",
             patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/plugin-prompts/{prompt_id}",
+            post(api::resolve_plugin_prompt).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -163,6 +176,17 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/sessions/{id}/file/raw", get(api::session_file_raw))
+        .route(
+            "/api/sessions/{id}/files",
+            get(api::list_session_dir)
+                .post(api::create_session_entry)
+                .delete(api::delete_session_entry)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/files/move",
+            post(api::move_session_entry).layer(read_only.clone()),
+        )
         // Read-only runtime read: one Hello, one Snapshot, one clean close.
         .route("/api/runtime/read/ws", get(runtime_ws::runtime_ws))
         .route(
@@ -211,6 +235,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/ignored",
             patch(api::update_session_ignored).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/hidden",
+            patch(api::update_session_hidden).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/reclaim-ownership",
@@ -339,6 +367,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/groups/collapse",
             patch(api::collapse_group).layer(read_only.clone()),
         )
+        .route(
+            "/api/groups/hide",
+            patch(api::hide_group).layer(read_only.clone()),
+        )
         .route("/api/reorder", post(api::reorder).layer(read_only.clone()))
         .route(
             "/api/projects",
@@ -380,6 +412,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // The CityHall config bundle an admin hands to CityHall.
         .route("/api/cityhall/bundle", get(api::get_cityhall_bundle))
         .route("/api/cityhall/apply", post(api::apply_cityhall_bundle))
+        .route(
+            "/api/daemon/replaced-binary",
+            post(api::report_replaced_binary),
+        )
+        .route("/api/daemon/restart", post(api::restart_daemon))
         .route("/api/tips", get(api::get_tips))
         .route(
             "/api/tips/show",
@@ -400,6 +437,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/plugins/{id}/pages/{page_id}/ticket",
             post(api::mint_plugin_page_ticket),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/terminal",
+            post(api::open_plugin_page_terminal).layer(read_only.clone()),
         )
         .route("/api/suggestions", get(api::get_suggestions))
         .route(
@@ -474,6 +515,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/plugins/updates", get(api::plugin_updates))
         .route("/api/plugins/discover", get(api::plugin_discover))
         .route("/api/plugins/details", get(api::plugin_details))
+        .route(
+            "/api/plugins/agent-extensions/offer",
+            get(api::agent_extension_offer),
+        )
+        .route(
+            "/api/plugins/agent-extensions/decision",
+            post(api::decide_agent_extension).layer(read_only.clone()),
+        )
         .route(
             "/api/plugins/{id}/enabled",
             post(api::set_plugin_enabled).layer(read_only.clone()),
@@ -685,10 +734,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_acp).layer(read_only.clone()),
         )
         .route(
-            "/api/acp/agents/{agent}/install",
-            post(api::install_adapter),
-        )
-        .route(
             "/api/sessions/{id}/acp/install-agent",
             post(api::install_agent),
         )
@@ -772,7 +817,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(

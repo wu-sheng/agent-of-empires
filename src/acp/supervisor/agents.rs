@@ -120,7 +120,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 /// The agent a session's prompts are classified as: its worker's registry key, or for a session
 /// with no worker, the agent its next spawn picks.
 #[derive(Debug, Clone)]
-pub(crate) enum SessionAgent {
+pub enum SessionAgent {
     Worker(String),
     Next {
         tool: String,
@@ -128,16 +128,56 @@ pub(crate) enum SessionAgent {
     },
 }
 
-/// The agent a turn was classified for and the profile that classified it.
+/// The agent a turn was classified for and the execution that classified it.
 #[derive(Debug, Clone)]
-pub(crate) struct Classified {
-    pub(crate) agent: String,
-    pub(crate) profile: &'static crate::acp::agent_profiles::AgentProfile,
+pub struct Classified {
+    pub agent: String,
+    pub execution: crate::acp::agent_profiles::Execution,
+}
+
+impl Classified {
+    /// This pin with [`crate::acp::agent_profiles::live_execution`] applied under the session's
+    /// configuration from `profile` and `project_path`. A built-in agent skips the read.
+    pub async fn live(self, profile: &str, project_path: &Path) -> Classified {
+        if crate::acp::agent_profiles::is_builtin(&self.agent) {
+            return self;
+        }
+        let fallback = self.clone();
+        with_resolved_config(profile, project_path, move |cfg| Classified {
+            execution: crate::acp::agent_profiles::live_execution(
+                self.execution,
+                &cfg.session,
+                &self.agent,
+            ),
+            agent: self.agent,
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+
+    /// The execution for a plugin's message: only an alias core drives for the agent resets.
+    pub async fn for_plugin_message(
+        self,
+        profile: &str,
+        project_path: &Path,
+    ) -> crate::acp::agent_profiles::Execution {
+        let fallback = self
+            .execution
+            .clone()
+            .resets_only_as(&crate::acp::agent_profiles::resolve(&self.agent).execution);
+        with_resolved_config(profile, project_path, move |cfg| {
+            let core = &crate::acp::agent_profiles::resolve_with_config(&self.agent, &cfg.session)
+                .execution;
+            self.execution.resets_only_as(core)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
 }
 
 impl SessionAgent {
-    /// The agent and its profile under resolved configuration, with any declared reset alias.
-    pub(crate) fn classify_with(
+    /// The agent and its execution under resolved configuration, with any declared reset alias.
+    pub fn classify_with(
         &self,
         registry: &AgentRegistry,
         session_config: &crate::session::config::SessionConfig,
@@ -155,37 +195,39 @@ impl SessionAgent {
                 )
             }
         };
-        let profile = crate::acp::agent_profiles::resolve_with_config(&agent, session_config);
-        Classified { agent, profile }
+        let execution =
+            crate::acp::agent_profiles::resolve_session(registry, session_config, &agent).execution;
+        Classified { agent, execution }
     }
 
     /// [`Self::classify_with`] for a session whose configuration resolves
-    /// from `profile` and `project_path`. A built-in worker skips the configuration read.
-    pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
-        use crate::acp::agent_profiles::{is_builtin, resolve};
+    /// from `profile` and `project_path`. A worker on a built-in row skips the configuration read.
+    pub async fn classify(self, profile: &str, project_path: &Path) -> Classified {
+        let registry = AgentRegistry::with_defaults();
         let fallback = match &self {
-            Self::Worker(key) if is_builtin(key) => {
+            Self::Worker(key) if registry.builtin_row(key).is_some() => {
                 return Classified {
                     agent: key.clone(),
-                    profile: resolve(key),
+                    execution: crate::acp::agent_profiles::resolve(key).execution.clone(),
                 }
             }
             Self::Worker(key) => Classified {
                 agent: key.clone(),
-                profile: resolve(key),
+                execution: crate::acp::agent_profiles::resolve_session(
+                    &registry,
+                    &crate::session::config::SessionConfig::default(),
+                    key,
+                )
+                .execution,
             },
             Self::Next { .. } => self.classify_with(
-                &AgentRegistry::with_defaults(),
+                &registry,
                 &crate::session::config::SessionConfig::default(),
                 crate::session::config::AcpConfig::default().resolved_default_agent(),
             ),
         };
         with_resolved_config(profile, project_path, move |cfg| {
-            self.classify_with(
-                &AgentRegistry::with_defaults(),
-                &cfg.session,
-                cfg.acp.resolved_default_agent(),
-            )
+            self.classify_with(&registry, &cfg.session, cfg.acp.resolved_default_agent())
         })
         .await
         .unwrap_or(fallback)
@@ -217,10 +259,7 @@ fn command_matches_binary(command: &str, binary: &str) -> bool {
 }
 
 /// Command override from a persisted launch command; `None` keeps the registry default.
-pub(crate) fn command_override_for_spawn(
-    tool: &str,
-    command: &str,
-) -> Option<AgentCommandOverride> {
+pub fn command_override_for_spawn(tool: &str, command: &str) -> Option<AgentCommandOverride> {
     let command = command.trim();
     (!command.is_empty()).then(|| AgentCommandOverride {
         logical_tool: tool.to_string(),
@@ -231,7 +270,7 @@ pub(crate) fn command_override_for_spawn(
 /// Overlay an instance command override onto a registry spec, keeping the
 /// registry args after the override's own. Skipped unless the spec is the
 /// logical tool's own built-in adapter binary.
-pub(crate) fn apply_agent_command_override(
+pub fn apply_agent_command_override(
     selected_agent: &str,
     spec_from_registry: bool,
     ovr: &AgentCommandOverride,
@@ -327,93 +366,6 @@ mod tests {
             description: "test".into(),
             env_allowlist: None,
             plugin_env: None,
-        }
-    }
-
-    #[test]
-    fn command_override_applies_only_to_the_tools_own_registry_binary() {
-        // (agent, from registry, spec command, spec args, override tool, override, want command, want args)
-        type Case<'a> = (
-            &'a str,
-            bool,
-            &'a str,
-            &'a [&'a str],
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a [&'a str],
-        );
-        let cases: [Case; 5] = [
-            (
-                "opencode",
-                true,
-                "opencode",
-                &["acp"],
-                "opencode",
-                "opencode-plannotator",
-                "opencode-plannotator",
-                &["acp"],
-            ),
-            (
-                "opencode",
-                true,
-                "opencode",
-                &["acp"],
-                "opencode",
-                "opencode-plannotator --profile plan",
-                "opencode-plannotator",
-                &["--profile", "plan", "acp"],
-            ),
-            (
-                "opencode",
-                false,
-                "opencode",
-                &["acp"],
-                "opencode",
-                "opencode-plannotator",
-                "opencode",
-                &["acp"],
-            ),
-            (
-                "claude",
-                true,
-                "claude-agent-acp",
-                &[],
-                "claude",
-                "claude-wrapper",
-                "claude-agent-acp",
-                &[],
-            ),
-            (
-                "aoe-agent",
-                true,
-                "aoe-agent",
-                &[],
-                "opencode",
-                "opencode-plannotator",
-                "aoe-agent",
-                &[],
-            ),
-        ];
-        for (agent, from_registry, command, args, tool, ovr, want_command, want_args) in cases {
-            let mut s = spec(command, args);
-            let ovr = AgentCommandOverride {
-                logical_tool: tool.into(),
-                command: ovr.into(),
-            };
-            apply_agent_command_override(agent, from_registry, &ovr, &mut s).unwrap();
-            assert_eq!(
-                (s.command.as_str(), s.args.as_slice()),
-                (
-                    want_command,
-                    want_args
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .as_slice()
-                ),
-                "{agent} {ovr:?}"
-            );
         }
     }
 
@@ -545,230 +497,6 @@ mod tests {
                     "{label}: expected UnknownAgent, got {got:?}"
                 ),
             }
-        }
-    }
-
-    #[test]
-    fn wrapper_substitution_is_reported_only_when_a_wrapper_runs_its_base() {
-        let registry = AgentRegistry::with_defaults();
-        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        let detect_as = map(&[
-            ("claude-personal", "claude"),
-            ("codex-personal", "codex"),
-            ("kimi-personal", "kimi"),
-        ]);
-        // (tool, agent, expected wrapper and base)
-        for (tool, agent, want) in [
-            ("claude-personal", "claude", ("claude-personal", "claude")),
-            (
-                "codex-personal",
-                "codex-personal",
-                ("codex-personal", "codex"),
-            ),
-            ("plain-tool", "kimi-personal", ("kimi-personal", "kimi")),
-        ] {
-            let got = wrapper_substitution_for(&registry, tool, agent, true, &detect_as);
-            assert_eq!(
-                got.as_ref().map(|(w, b)| (w.as_str(), b.as_str())),
-                Some(want),
-                "{tool:?} -> {agent:?}"
-            );
-        }
-
-        let mapped_builtin = map(&[("claude", "codex")]);
-        let silent = [
-            ("claude", "claude", true, detect_as.clone()),
-            ("claude", "claude", true, mapped_builtin.clone()),
-            ("claude", "claude", true, map(&[("claude", "claude")])),
-            ("claude", "codex", true, mapped_builtin),
-            ("plain-tool", "codex", true, map(&[("codex", "claude")])),
-            (
-                "claude-personal",
-                "claude-personal",
-                true,
-                map(&[("claude-personal", "cursor")]),
-            ),
-            ("claude-personal", "codex", true, detect_as.clone()),
-            ("claude-personal", "claude-personal", false, detect_as),
-            ("plain-tool", "aoe-agent", true, HashMap::new()),
-        ];
-        for (tool, agent, from_registry, detect_as) in silent {
-            assert_eq!(
-                wrapper_substitution_for(&registry, tool, agent, from_registry, &detect_as),
-                None,
-                "{tool} -> {agent} ({from_registry}, {detect_as:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn the_executing_adapter_decides_credential_reference_support() {
-        let registry = AgentRegistry::with_defaults();
-        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        // (agent, spec from registry, detect-as, expected executing adapter, expands refs)
-        for (agent, from_registry, detect_as, native, expands) in [
-            (
-                "work-claude",
-                true,
-                map(&[("work-claude", "claude")]),
-                "claude",
-                true,
-            ),
-            (
-                "work-claude",
-                true,
-                map(&[("work-claude", "codex")]),
-                "codex",
-                false,
-            ),
-            (
-                "work-claude",
-                false,
-                map(&[("work-claude", "claude")]),
-                "work-claude",
-                false,
-            ),
-            ("claude", true, map(&[("claude", "codex")]), "claude", true),
-            ("work-claude", true, HashMap::new(), "work-claude", false),
-        ] {
-            let substitution =
-                wrapper_substitution_for(&registry, agent, agent, from_registry, &detect_as);
-            let (target, got) = launch_keys(agent, &substitution);
-            assert_eq!(target, agent, "{agent} {detect_as:?}");
-            assert_eq!(got, native, "{agent} {detect_as:?}");
-            assert_eq!(
-                crate::acp::agent_profiles::resolve(got).expands_mcp_env_refs,
-                expands,
-                "{agent} {detect_as:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn unregistered_tool_falls_back_to_the_configured_default_agent() {
-        let (_home, tmp) = isolate_home();
-        let cfg_path = crate::session::get_app_dir().unwrap().join("config.toml");
-        let sup = Supervisor::new(VecSink::new());
-
-        // (configured acp.default_agent, tool, expected agent)
-        let cases = [
-            (None, "plain-tool", "claude-code"),
-            (None, "claude", "claude"),
-            (Some("codex"), "opencode", "opencode"),
-            (Some("codex"), "plain-tool", "codex"),
-            (Some("codex"), "claude", "claude"),
-            (Some("   "), "plain-tool", "claude-code"),
-        ];
-        for (configured, tool, expected) in cases {
-            let body = configured
-                .map(|agent| format!("[acp]\ndefault_agent = \"{agent}\"\n"))
-                .unwrap_or_default();
-            std::fs::write(&cfg_path, body).unwrap();
-            let got = sup.pick_agent_for_tool(tool, None, "", tmp.path()).await;
-            assert_eq!(got, expected, "default={configured:?} tool={tool}");
-        }
-
-        // A wrapper's own acp cmd wins over the base it is declared to run.
-        std::fs::write(
-            &cfg_path,
-            "[session.agent_acp_cmd]\nclaude-acct = \"/state/acct-acp.sh\"\n\
-             [session.agent_detect_as]\nclaude-acct = \"claude\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            sup.pick_agent_for_tool("claude-acct", None, "", tmp.path())
-                .await,
-            "claude-acct"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn spawn_path_emits_the_wrapper_warning() {
-        let (_home, tmp) = isolate_home();
-        let logs = crate::session::test_support::LogCapture::start();
-        let sup = Supervisor::new(VecSink::new());
-        std::fs::write(
-            crate::session::get_app_dir().unwrap().join("config.toml"),
-            "\n[session.agent_detect_as]\nclaude-personal = \"claude\"\n",
-        )
-        .unwrap();
-
-        let mut req = spawn_request("s-wire");
-        req.agent = "claude-personal".into();
-        req.tool = "claude-personal".into();
-        req.cwd = tmp.path().join("does-not-exist");
-        assert!(
-            sup.spawn(
-                req,
-                crate::process::worker_registry::ResumeAuthority::Explicit
-            )
-            .await
-            .is_err(),
-            "launch into a missing working directory must fail"
-        );
-        let logs = logs.contents();
-        assert!(
-            logs.contains("s-wire") && logs.contains("will not be executed"),
-            "spawn path must emit the wrapper warning before the launch fails"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn agent_is_valid_switch_target_uses_the_profile_config() {
-        let (_home, tmp) = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
-        let write = |path: std::path::PathBuf, body: &str| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        write(
-            crate::session::get_app_dir().unwrap().join("config.toml"),
-            r#"
-[session.agent_acp_cmd]
-cursor-acp-bridge = "agent acp"
-broken = ""
-
-[session.agent_detect_as]
-lenovo-claude = "claude"
-my-cursor = "cursor"
-"#,
-        );
-        write(
-            crate::session::get_profile_dir_path("cursor")
-                .unwrap()
-                .join("config.toml"),
-            "[session.agent_acp_cmd]\nprofile-bridge = \"agent acp\"\n",
-        );
-
-        let cases = [
-            ("claude", "", true),
-            ("cursor-acp-bridge", "", true),
-            ("unknown-agent", "", false),
-            ("broken", "", false),
-            ("lenovo-claude", "", true),
-            // A terminal-only base has no ACP adapter.
-            ("my-cursor", "", false),
-            ("profile-bridge", "cursor", true),
-            ("profile-bridge", "other", false),
-        ];
-        for (name, profile, expected) in cases {
-            let got = sup
-                .agent_is_valid_switch_target(name, profile, tmp.path())
-                .await;
-            assert_eq!(got, expected, "{name:?} in profile {profile:?}");
         }
     }
 }

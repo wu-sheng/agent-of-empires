@@ -6,7 +6,7 @@ use anyhow::bail;
 
 #[derive(Debug, thiserror::Error)]
 #[error("agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching this host session")]
-pub(crate) struct HostHookApprovalRequired;
+pub struct HostHookApprovalRequired;
 
 /// `program` is the basename of the executable the launch runs. A bare-token wrapper such as
 /// `company-codex` can be the agent itself under another name (a symlink or copy), so the identity
@@ -58,13 +58,13 @@ pub(crate) fn generic_host_config_path_for(
         crate::agents::HookFormat::CodexJson => {
             crate::hooks::codex_hooks_json_path_in(home, host_environment)
         }
-        crate::agents::HookFormat::JsonSettings => {
+        crate::agents::HookFormat::JsonSettings | crate::agents::HookFormat::JsonNamedGroups => {
             crate::hooks::agent_settings_path_in(home, hook_cfg, host_environment)
         }
     }
 }
 
-pub(crate) fn sidecar_host_config_path_for(
+pub fn sidecar_host_config_path_for(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     sidecar: &crate::agents::SidecarHooks,
@@ -95,7 +95,7 @@ pub(crate) fn sidecar_host_config_path_for(
 /// What a launch would write into one agent's own host config, and what each
 /// hook does. Shared by the TUI approval dialog and `aoe hooks approve`, so
 /// both describe the same install from the same resolution.
-pub(crate) struct HostHookDisclosure {
+pub struct HostHookDisclosure {
     pub settings_paths: Vec<String>,
     /// Plugin-declared trust files a launch may write when
     /// `session.pre_trust_agent_folders` is on.
@@ -123,7 +123,7 @@ pub(crate) struct HostHookDisclosure {
 /// misses that. The fallbacks are `Instance::status_agent`'s, and the last of
 /// them reads the session's stored alias, which can have drifted from the
 /// config this reads.
-pub(crate) fn host_hook_agent(
+pub fn host_hook_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -142,7 +142,7 @@ pub(crate) fn host_hook_agent(
 /// The active plugin declaration that runs `tool` as `command`. It outranks the
 /// built-in a command's first word names, as at launch (`Instance::resolved_agent`),
 /// so what is disclosed is what is installed.
-pub(crate) fn host_hook_declared_agent(
+pub fn host_hook_declared_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -171,7 +171,7 @@ pub(crate) fn host_hook_declared_agent(
 /// can move `agent_detect_as`, which is where the launcher's agent comes from;
 /// the other fields the disclosure reads are repo-denied, so merging costs
 /// the paths nothing. `aoe hooks status` has no project and cannot use this.
-pub(crate) fn host_hook_disclosure_config_with_repo(
+pub fn host_hook_disclosure_config_with_repo(
     profile: &str,
     project_path: &Path,
 ) -> crate::session::config::Config {
@@ -233,7 +233,7 @@ fn routed_settings_path(
 /// Resolve the disclosure for `tool_name`, which a launch runs as `agent`.
 /// `config` is the profile-merged config whose environment and session config
 /// decide the paths.
-pub(crate) fn host_hook_disclosure(
+pub fn host_hook_disclosure(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     config: &crate::session::config::Config,
@@ -251,7 +251,7 @@ pub(crate) fn host_hook_disclosure(
     let home = host_home(host_env).unwrap_or_else(|| std::path::PathBuf::from("~"));
     let session_config = &config.session;
 
-    if let Some(trust) = crate::agents::declared_trust(agent) {
+    if let Some(trust) = agent.trust {
         disclosure.trust_paths.push(
             crate::hooks::declared_trust_path(
                 trust,
@@ -297,8 +297,8 @@ pub(crate) fn host_hook_disclosure(
             }));
     }
     // Only Codex reads a feature flag, and only beside its hooks.json. Kimi
-    // and settl name their own `config.toml` but install their hooks whatever
-    // it says, so probing them would drop events a launch still writes.
+    // names its own `config.toml` but installs its hooks whatever it says, so
+    // probing it would drop events a launch still writes.
     disclosure.disabled_by_agent = is_codex_json
         .then(|| crate::hooks::codex_hooks_disabled_at(&path))
         .flatten();
@@ -351,7 +351,7 @@ pub(crate) fn host_hook_disclosure(
 /// later Kiro one. Reads no agent config and runs no process, because the binary
 /// and the current setting can change between the approval and that launch, so
 /// the surfaces state what is permitted rather than what happened today.
-pub(crate) fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
+pub fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
     crate::agents::native_agents()
         .filter_map(|agent| {
             let note = agent.sidecar_hooks.as_ref()?.post_install_note?;
@@ -366,7 +366,7 @@ impl Instance {
     /// keep their terminal attached and their output captured, so a CLI user
     /// can still answer an interactive prompt. `cancel` stops the sandbox's
     /// container setup, and kills its image pull.
-    pub(crate) fn run_pre_launch_hooks(
+    pub fn run_pre_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
@@ -383,13 +383,16 @@ impl Instance {
     /// needs its sandbox login (see [`Self::ensure_sandbox_launchable`]), refused before any
     /// hook runs or any container comes up. The creation of a session runs the hooks without
     /// that admission: it launches no agent, and its first launch is admitted on its own.
-    pub(crate) fn run_agent_launch_hooks(
+    pub fn run_agent_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
         progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
         launch_generation: Option<u64>,
     ) -> Result<()> {
+        if let Some(generation) = launch_generation {
+            self.set_launch_owner(store, generation, None)?;
+        }
         if self.is_sandboxed() {
             self.ensure_sandbox_launchable(store)?;
         }
@@ -442,6 +445,9 @@ impl Instance {
                 launch_generation,
                 Self::mint_before_start_env,
             )?;
+            if let Some(generation) = launch_generation {
+                self.set_launch_owner(store, generation, None)?;
+            }
             if let (Some((hook_cmds, from_repo)), Some(sandbox)) =
                 (on_launch_hooks.as_ref(), self.sandbox_info.as_ref())
             {
@@ -509,14 +515,14 @@ impl Instance {
 
     /// A workspace directory holds no repo config, so a workspace reads it from the
     /// launch repo's checkout, which stays first as projects are added.
-    pub(crate) fn repo_config_path(&self) -> &Path {
+    pub fn repo_config_path(&self) -> &Path {
         let launch_repo = self.workspace_info.as_ref().and_then(|w| w.repos.first());
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
 
     /// The path a registered Project is keyed by: the launch repo's main checkout for a
     /// workspace, else [`Self::repo_path`].
-    pub(crate) fn project_registry_path(&self) -> &str {
+    pub fn project_registry_path(&self) -> &str {
         match self.workspace_info.as_ref().and_then(|w| w.repos.first()) {
             Some(repo) => &repo.main_repo_path,
             None => self.repo_path(),
@@ -525,7 +531,7 @@ impl Instance {
 
     /// Repo hooks run where their config lives; global and profile hooks run in the
     /// session directory.
-    pub(crate) fn hook_workdir(&self, from_repo: bool) -> &Path {
+    pub fn hook_workdir(&self, from_repo: bool) -> &Path {
         if from_repo {
             self.repo_config_path()
         } else {
@@ -533,7 +539,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn hook_container_workdir(&self, from_repo: bool) -> String {
+    pub fn hook_container_workdir(&self, from_repo: bool) -> String {
         let workdir = self.container_workdir();
         let relative = self
             .workspace_info
@@ -632,7 +638,7 @@ impl Instance {
 
     /// The approval half of `ensure_disclosed_host_hook_path`, which a create checks before
     /// it persists the row so the refusal reaches the form instead of the Session.
-    pub(crate) fn require_host_hook_approval(&mut self) -> Result<()> {
+    pub fn require_host_hook_approval(&mut self) -> Result<()> {
         self.with_hook_agent(|this, agent| {
             let Some(agent) = agent else {
                 return Ok(());
@@ -836,7 +842,8 @@ impl Instance {
                     }
                 }
             }
-            crate::agents::HookFormat::JsonSettings => {
+            crate::agents::HookFormat::JsonSettings
+            | crate::agents::HookFormat::JsonNamedGroups => {
                 // An install replaces every AoE entry in the file, so a plugin
                 // must not share a built-in agent's file and strip its hooks.
                 if hook_cfg.strict
@@ -884,22 +891,9 @@ impl Instance {
             .unwrap_or_else(|_| self.project_path.clone());
         let environment = self.resolved_host_environment();
         let config_dir = config.session.agent_config_dir_for(&self.tool, &home);
-        // One writer per origin: native agents write by name, a declaration through
-        // its own trust table. The bundled Claude fallback carries a table too, but
-        // is native, and a declaration reusing its tool name must not inherit the
-        // name-based write.
-        if crate::agents::is_native(agent) {
-            if let Err(e) = crate::hooks::trust_host_project(
-                agent.name,
-                &home,
-                &environment,
-                config_dir.as_deref(),
-                &project_path,
-            ) {
-                tracing::warn!(target: "session.store",
-                    "Failed to pre-trust {} in the host {} config: {}", project_path, agent.name, e);
-            }
-        } else if let Some(trust) = agent.trust {
+        // One writer per origin: an agent with a trust table (a declaration or the
+        // bundled Claude fallback) writes through it; other native agents by name.
+        if let Some(trust) = agent.trust {
             let path = crate::hooks::declared_trust_path(
                 trust,
                 &home,
@@ -929,15 +923,23 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
+            // A `home` trust file may name folders, so it could also reach a settings file.
+            let session = &config.session;
             if crate::hooks::is_other_builtin_trust_file(
                 &path,
                 agent.name,
                 &home,
                 &environment,
-                &config.session,
+                session,
+            ) || crate::hooks::is_other_builtin_hook_path(
+                &path,
+                agent.name,
+                &home,
+                &environment,
+                session,
             ) {
                 tracing::warn!(target: "session.store",
-                    "Not pre-trusting {} for {}: {} is another agent's trust file",
+                    "Not pre-trusting {} for {}: {} is another agent's trust or settings file",
                     project_path, agent.name, path.display());
                 return;
             }
@@ -949,6 +951,17 @@ impl Instance {
             ) {
                 tracing::warn!(target: "session.store",
                     "Failed to pre-trust {} in {}: {}", project_path, path.display(), e);
+            }
+        } else if crate::agents::is_native(agent) {
+            if let Err(e) = crate::hooks::trust_host_project(
+                agent.name,
+                &home,
+                &environment,
+                config_dir.as_deref(),
+                &project_path,
+            ) {
+                tracing::warn!(target: "session.store",
+                    "Failed to pre-trust {} in the host {} config: {}", project_path, agent.name, e);
             }
         }
     }
@@ -1181,16 +1194,6 @@ mod tests {
 
     use crate::session::test_support::EnvGuard;
 
-    fn expected_status_prefix(profile: &str, instance_id: &str, agent: &str) -> String {
-        format!(
-            "AOE_PROFILE={} AOE_INSTANCE_ID={} AOE_HOOK_BIN={} AOE_AGENT_PID=$$ AOE_AGENT_BIN={} ",
-            shell_escape(profile),
-            shell_escape(instance_id),
-            shell_escape(&std::env::current_exe().unwrap().to_string_lossy()),
-            shell_escape(crate::agents::get_agent(agent).unwrap().binary)
-        )
-    }
-
     fn hook_inst(tool: &str) -> Instance {
         let mut inst = Instance::new(tool, "/tmp/test");
         inst.tool = tool.to_string();
@@ -1201,13 +1204,6 @@ mod tests {
     fn write_profile(profile: &str, config: &str) {
         let dir = crate::session::get_profile_dir(profile).unwrap();
         std::fs::write(dir.join("config.toml"), config).unwrap();
-    }
-
-    fn assert_aoe_codex_hooks(path: &std::path::Path) {
-        let hooks = std::fs::read_to_string(path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&hooks).unwrap();
-        assert!(parsed["hooks"]["PreToolUse"].is_array());
-        assert!(hooks.contains("aoe-hooks"));
     }
 
     fn acknowledge_hooks() {
@@ -1283,131 +1279,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_settings_are_reported_once_per_target() {
-        let cases = [
-            (
-                anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)),
-                true,
-            ),
-            (
-                anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-                false,
-            ),
-            (anyhow::anyhow!("hooks key is not a JSON object"), false),
-        ];
-        for (error, want) in &cases {
-            assert_eq!(is_read_only_filesystem(error), *want, "{error}");
-        }
-
-        // Per target, so one unwritable settings file does not silence the
-        // report for another, and two paths onto one target report once.
-        let dir = tempfile::tempdir().unwrap();
-        let one = dir.path().join("one.json");
-        let two = dir.path().join("two.json");
-        std::fs::write(&one, "{}").unwrap();
-        std::fs::write(&two, "{}").unwrap();
-        assert!(first_read_only_report(&one).is_some());
-        assert!(first_read_only_report(&one).is_none());
-        assert!(first_read_only_report(&two).is_some());
-
-        #[cfg(unix)]
-        {
-            let target = dir.path().join("shared.json");
-            std::fs::write(&target, "{}").unwrap();
-            let link = dir.path().join("link.json");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            let reported = first_read_only_report(&target).expect("first report names the target");
-            assert_eq!(reported, std::fs::canonicalize(&target).unwrap());
-            assert!(
-                first_read_only_report(&link).is_none(),
-                "a symlink onto an already-reported target must not report again"
-            );
-
-            let real = dir.path().join("real");
-            std::fs::create_dir(&real).unwrap();
-            let alias = dir.path().join("alias");
-            std::os::unix::fs::symlink(&real, &alias).unwrap();
-            let reported = first_read_only_report(&real.join("absent.json"))
-                .expect("first report for a missing file");
-            assert_eq!(
-                reported,
-                std::fs::canonicalize(&real).unwrap().join("absent.json")
-            );
-            assert!(
-                first_read_only_report(&alias.join("absent.json")).is_none(),
-                "a missing file reached through a symlinked parent shares its target"
-            );
-        }
-    }
-
-    /// The cases above build their own errors, so they cannot show that a real `install_hooks`
-    /// failure carries a downcastable `io::Error` at all, which is what the classification rests
-    /// on.
-    #[test]
-    fn a_real_install_hooks_error_keeps_its_io_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        // A directory where the settings file belongs: `install_hooks` reads it
-        // before writing, so the error comes from the real path.
-        std::fs::create_dir(&settings).unwrap();
-
-        let error = crate::hooks::install_hooks(
-            &settings,
-            &[] as &[crate::agents::ResolvedHookEvent],
-            crate::hooks::HookInstallTarget::Host,
-        )
-        .expect_err("reading a directory as settings must fail");
-
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.downcast_ref::<std::io::Error>().is_some()),
-            "install_hooks must keep an io::Error in its chain: {error:?}"
-        );
-        assert!(!is_read_only_filesystem(&error), "{error:?}");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn cursor_sidecar_resolves_bare_config_dir_environment_entry() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let custom = temp.path().join("cursor-custom");
-        let _cursor = EnvGuard::set(&[("CURSOR_CONFIG_DIR", custom.as_os_str())]);
-        crate::session::config::update_config(|config| {
-            config.environment = vec!["CURSOR_CONFIG_DIR".to_string()];
-        })
-        .unwrap();
-
-        let mut inst = tool_instance("cursor", "/tmp/test");
-        inst.pending_host_env = vec![(
-            "CURSOR_CONFIG_DIR".to_string(),
-            temp.path()
-                .join("undisclosed-dynamic-path")
-                .to_string_lossy()
-                .into_owned(),
-        )];
-        let config = crate::session::config::profile_config::resolve_config_or_warn("");
-        let sidecar = crate::agents::get_agent("cursor")
-            .unwrap()
-            .sidecar_hooks
-            .as_ref()
-            .unwrap();
-
-        assert_eq!(
-            sidecar_host_config_path_for(
-                &inst.tool,
-                inst.resolved_agent().unwrap(),
-                sidecar,
-                temp.path(),
-                &config.session,
-                &inst.resolved_host_environment(),
-            ),
-            temp.path().join("undisclosed-dynamic-path/hooks.json")
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn cursor_before_session_config_dir_change_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
@@ -1437,88 +1308,6 @@ mod tests {
             .contains("before_session changed the agent hook path"));
         assert!(!launch_path.join("hooks.json").exists());
         assert!(!profile_path.join("hooks.json").exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn profile_home_routes_host_hook_installation() {
-        let process_home = tempfile::tempdir().unwrap();
-        let profile_home = tempfile::tempdir().unwrap();
-        let _env = EnvGuard::set(&[
-            ("HOME", process_home.path().as_os_str()),
-            ("AOE_TEST_ALT_HOME", profile_home.path().as_os_str()),
-        ]);
-        let _app = crate::session::test_support::isolate_app_dir_at(process_home.path());
-        acknowledge_hooks();
-        crate::session::config::update_config(|config| {
-            config.environment = vec!["HOME=$AOE_TEST_ALT_HOME".to_string()];
-        })
-        .unwrap();
-        let mut inst = Instance::new("profile home", "/tmp/test");
-        inst.tool = "cursor".to_string();
-
-        assert_eq!(
-            host_home(&inst.resolved_host_environment()).as_deref(),
-            Some(profile_home.path())
-        );
-        inst.install_agent_hooks(crate::agents::get_agent("cursor"));
-
-        assert!(profile_home.path().join(".cursor/hooks.json").is_file());
-        assert!(!process_home.path().join(".cursor/hooks.json").exists());
-        assert!(inst.identity_publisher_launched);
-    }
-
-    /// A resumed Claude session runs against the store its binding records,
-    /// which the native execution exports as `CLAUDE_CONFIG_DIR` and the
-    /// profile environment never sees. Hooks resolved from that environment
-    /// therefore land in `~/.claude/settings.json`, a file Claude does not
-    /// open: no identity publication, no status events. The routed store has
-    /// to reach both the guard that approves the path and the installer that
-    /// writes it, so the file written is the file the guard approved.
-    #[test]
-    #[serial_test::serial]
-    fn a_routed_claude_store_receives_the_hooks_the_guard_approved() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let routed = tmp.path().join("recorded-store");
-        std::fs::create_dir_all(&routed).unwrap();
-        acknowledge_hooks();
-        let sid = "11111111-1111-4111-8111-111111111111";
-        let mut inst = tool_instance("claude", tmp.path().to_str().unwrap());
-        inst.resume_intent = crate::session::instance::ResumeIntent::Use(sid.into());
-        inst.resume_binding = Some(crate::session::instance::ConversationBinding {
-            session_id: sid.into(),
-            execution: Some(crate::session::ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec![routed.clone()],
-                configuration: Vec::new(),
-                cwd: tmp.path().to_path_buf(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: Some(true),
-            }),
-            provenance: crate::session::instance::ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        let agent = crate::agents::get_agent("claude").unwrap();
-
-        inst.ensure_disclosed_host_hook_path(Some(agent)).unwrap();
-        inst.install_agent_hooks(Some(agent));
-
-        let installed = std::fs::read_to_string(routed.join("settings.json")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&installed).unwrap();
-        assert!(
-            installed.contains("__extract-session-id"),
-            "the routed store carries no identity hook: {installed}"
-        );
-        assert!(parsed["hooks"]["SessionStart"].is_array());
-        assert!(
-            !tmp.path().join(".claude/settings.json").exists(),
-            "hooks landed outside the store the launch routes to"
-        );
-        assert!(inst.identity_publisher_launched);
     }
 
     /// A `before_session` redirect of the declared trust path is not written to,
@@ -1568,74 +1357,6 @@ mod tests {
         assert!(disclosed.join(".example.json").exists());
     }
 
-    /// A declared agent aliased to a built-in through `detect_as` still gets its own
-    /// hooks and trust on a host launch.
-    #[test]
-    #[serial_test::serial]
-    fn a_declared_agent_is_selected_before_its_detect_as_alias() {
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        crate::session::test_support::install_agent_plugin(
-            "acme.aliased-declared",
-            "id = \"acme.aliased-declared\"\nname = \"Aliased\"\nversion = \"1.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"example-helper\"\n\
-             command = \"example-helper\"\n[agent_integrations.hooks]\n\
-             settings_rel_path = \".example/settings.json\"\nformat = \"json_settings\"\n\
-             [[agent_integrations.hooks.events]]\nevent = \"Stop\"\nstatus = \"idle\"\n\
-             [agent_integrations.trust]\nfile = \".example.json\"\nlocation = \"config_dir_or_home\"\n\
-             pointer = \"/projects/{path}/trusted\"\nvalue = true\nsandbox = \"always\"\n",
-        );
-        let mut instance = tool_instance("example-helper", tmp.path().to_str().unwrap());
-        instance.detect_as = "claude".into();
-
-        let name = instance.with_hook_agent(|_, agent| agent.map(|a| a.name.to_string()));
-
-        assert_eq!(name.as_deref(), Some("example-helper"));
-    }
-
-    /// A declaration whose command is a built-in binary is disclosed as the
-    /// declaration, which is what launch installs.
-    #[test]
-    #[serial_test::serial]
-    fn disclosure_prefers_the_declaration_over_the_built_in_its_command_names() {
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        crate::session::test_support::install_agent_plugin(
-            "acme.declared-claude-command",
-            "id = \"acme.declared-claude-command\"\nname = \"Declared\"\nversion = \"1.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"example-helper\"\n\
-             command = \"claude\"\n[agent_integrations.hooks]\n\
-             settings_rel_path = \".example/settings.json\"\nformat = \"json_settings\"\n\
-             [[agent_integrations.hooks.events]]\nevent = \"Stop\"\nstatus = \"idle\"\n",
-        );
-        let config = crate::session::config::profile_config::resolve_config_or_warn("");
-        assert_eq!(
-            host_hook_agent("example-helper", "claude", &config.session).map(|a| a.name),
-            Some("claude"),
-            "the command alone names the built-in"
-        );
-        let declared = host_hook_declared_agent("example-helper", "claude", &config.session)
-            .expect("the declaration is selected first");
-        let paths = declared
-            .with_definition(|agent| {
-                host_hook_disclosure("example-helper", agent, &config).settings_paths
-            })
-            .unwrap();
-        assert_eq!(
-            paths,
-            vec![tmp
-                .path()
-                .join(".example/settings.json")
-                .to_string_lossy()
-                .into_owned()]
-        );
-    }
-
     /// A plugin-declared agent gets its hooks and trust through the same launch
     /// wiring as a built-in one, and its writers fail closed.
     #[test]
@@ -1645,7 +1366,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(tmp.path());
         let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
+        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let manifest = |settings: &str, trust_file: &str| {
             format!(
                 "id = \"acme.declared-launch\"\nname = \"Declared launch\"\nversion = \"1.0.0\"\n\
@@ -1708,6 +1429,23 @@ mod tests {
         launch(&mut inst);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{not json");
 
+        // A named-group declaration gets AoE's `aoe` group through the same launch.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-launch",
+            &manifest(".example/hooks.json", ".example.json")
+                .replace("api_version = 28", "api_version = 58")
+                .replace("json_settings", "json_named_groups"),
+        );
+        launch(&mut inst);
+        let named: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".example/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let stop = named["aoe"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stop.contains("aoe-hooks"), "{named}");
+
         // Another agent's settings file is never taken over.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-launch",
@@ -1719,137 +1457,33 @@ mod tests {
             !tmp.path().join(".claude.json").exists(),
             "another agent's trust file is never written"
         );
-    }
 
-    #[test]
-    #[serial_test::serial]
-    fn codex_hook_installer_follows_detect_as_and_profile_hook_setting() {
-        // (tool, profile config, global hooks off, expect status events)
-        for (tool, profile, global_off, status_events) in [
-            ("my-codex-wrapper", None, false, true),
-            (
-                "codex",
-                Some("[session]\nagent_hooks = false\n"),
-                false,
-                false,
-            ),
-            ("codex", Some("[session]\nagent_hooks = true\n"), true, true),
+        // A `home` trust file may sit in folders, but is never another agent's settings file.
+        let home_list = |file: &str| {
+            manifest(".example/settings.json", file)
+                .replace("api_version = 28", "api_version = 59")
+                .replace("config_dir_or_home", "home")
+                .replace(
+                    "/projects/{path}/trusted\"\nvalue = true",
+                    "/trustedWorkspaces/-\"\nvalue = \"{path}\"",
+                )
+        };
+        for (file, written) in [
+            (".agy/cli/settings.json", true),
+            (".claude/settings.json", false),
         ] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let _codex_home_guard = EnvGuard::unset(&["CODEX_HOME"]);
-            let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-            if global_off {
-                crate::session::config::update_config(|global| {
-                    global.session.agent_hooks = false;
-                })
-                .unwrap();
-            }
-            acknowledge_hooks();
-            let mut inst = hook_inst(tool);
-            inst.detect_as = "codex".to_string();
-            if let Some(config) = profile {
-                write_profile("codex-hooks", config);
-                inst.source_profile = "codex-hooks".to_string();
-            }
-            inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as));
-
-            let hooks = tmp.path().join(".codex").join("hooks.json");
-            // The publisher names Codex, the pane's `AOE_AGENT_BIN`, even under a wrapper.
-            assert!(
-                std::fs::read_to_string(&hooks)
-                    .unwrap()
-                    .contains("__extract-session-id --field session-id --agent codex"),
-                "{tool} {profile:?}"
+            crate::session::test_support::install_agent_plugin(
+                "acme.declared-launch",
+                &home_list(file),
             );
-            if status_events {
-                assert_aoe_codex_hooks(&hooks);
-            } else {
-                // The `SessionStart` identity publisher is not optional; only it remains.
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
-                assert!(
-                    parsed["hooks"]["PreToolUse"].is_null(),
-                    "{tool} {profile:?}"
-                );
-                assert!(
-                    parsed["hooks"]["SessionStart"]
-                        .to_string()
-                        .contains("__extract-session-id"),
-                    "{tool} {profile:?}"
-                );
-            }
-            assert!(!tmp.path().join(".codex").join("config.toml").exists());
+            launch(&mut inst);
+            assert_eq!(tmp.path().join(file).exists(), written, "{file}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_codex_hook_installer_uses_resolved_codex_home() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _codex_home_guard = EnvGuard::unset(&["CODEX_HOME"]);
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-
-        let profile_codex_home = tmp.path().join("profile-codex-home");
-        let resolved_codex_home = tmp.path().join("before-session-codex-home");
-        let profile_dir = crate::session::get_profile_dir("codex-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!(
-                "environment = [\"CODEX_HOME={}\"]\n",
-                profile_codex_home.display()
-            ),
-        )
-        .unwrap();
-
-        acknowledge_hooks();
-        let mut inst = hook_inst("codex");
-        inst.source_profile = "codex-profile".to_string();
-        inst.pending_host_env = vec![(
-            "CODEX_HOME".to_string(),
-            resolved_codex_home.to_string_lossy().into_owned(),
-        )];
-        inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as));
-
-        assert_aoe_codex_hooks(&resolved_codex_home.join("hooks.json"));
-        assert!(!profile_codex_home.join("hooks.json").exists());
-        assert!(!tmp.path().join(".codex").join("hooks.json").exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_codex_host_hook_install_honors_codex_feature_opt_out() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _codex_home_guard = EnvGuard::unset(&["CODEX_HOME"]);
-        let _home_guard = EnvGuard::set(&[("HOME", tmp.path())]);
-        let profile_config = crate::session::config::Config::default();
-        let agent = crate::agents::get_agent("codex").unwrap();
-        let events = crate::agents::resolved_hook_events(agent, &profile_config).unwrap();
-
-        let writes = [
-            ("hooks-off", "[features]\nhooks = false\n"),
-            ("legacy-hooks-off", "[features]\ncodex_hooks = false\n"),
-            ("hooks-on", "[features]\nhooks = true\n"),
-        ]
-        .map(|(case, config)| {
-            let codex_home = tmp.path().join(case);
-            std::fs::create_dir_all(&codex_home).unwrap();
-            std::fs::write(codex_home.join("config.toml"), config).unwrap();
-
-            let mut inst = Instance::new(case, "/tmp/test");
-            inst.tool = "codex".to_string();
-            inst.detect_as = "codex".to_string();
-            inst.pending_host_env = vec![(
-                "CODEX_HOME".to_string(),
-                codex_home.to_string_lossy().into_owned(),
-            )];
-            let environment = inst.resolved_host_environment();
-            let home = host_home(&environment).unwrap();
-            inst.install_host_hooks(agent, &home, &profile_config.session, &environment, &events);
-
-            codex_home.join("hooks.json").exists()
-        });
-
-        assert_eq!(writes, [false, false, true]);
+        let listed = std::fs::read_to_string(tmp.path().join(".agy/cli/settings.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
+            serde_json::json!([project.to_str().unwrap()])
+        );
     }
 
     /// #4159: an event can install both an identity extractor and a status
@@ -1970,108 +1604,6 @@ mod tests {
         );
     }
 
-    /// Only Codex reads a feature flag, and only beside its own hooks.json.
-    /// Kimi and settl name a `config.toml` too, so a probe that reads it for
-    /// every agent drops events their installer still writes.
-    #[test]
-    #[serial_test::serial]
-    fn only_codex_reads_a_feature_flag_beside_its_hooks() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let _home = crate::session::test_support::isolate_home(tmp.path());
-        let _env = EnvGuard::unset(&["CODEX_HOME", "CLAUDE_CONFIG_DIR"]);
-        let config = crate::session::config::Config::default();
-
-        for (tool, file) in [
-            ("codex", ".codex/hooks.json"),
-            ("kimi", ".kimi-code/config.toml"),
-            ("settl", ".settl/config.toml"),
-        ] {
-            let host = tmp.path().join(file).parent().unwrap().to_path_buf();
-            std::fs::create_dir_all(&host).unwrap();
-            std::fs::write(host.join("config.toml"), "[features]\nhooks = false\n").unwrap();
-
-            let agent = crate::agents::get_agent(tool).unwrap();
-            let disclosure = host_hook_disclosure(tool, agent, &config);
-            assert_eq!(
-                disclosure.disabled_by_agent.is_some(),
-                tool == "codex",
-                "{tool}: only codex honours a feature flag beside its hooks"
-            );
-            assert!(
-                !disclosure.hook_commands.is_empty() || tool == "codex",
-                "{tool}: its events must stay listed"
-            );
-        }
-    }
-
-    /// Checked against the agent the resolver names and the file that
-    /// resolver's own rules pick, never against `status_agent`, which routes
-    /// through the same function and would stay green if the direct lookup
-    /// were removed.
-    #[test]
-    #[serial_test::serial]
-    fn disclosed_agent_follows_the_resolver_that_picks_the_launch_agent() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let corpdir = tmp.path().join("corpdir");
-
-        // (label, custom command, extra session config, expected agent, expected file)
-        let cases = [
-            (
-                "a command that is a built-in binary resolves to that binary, not the alias",
-                "claude",
-                "",
-                "claude",
-                ".claude/settings.json",
-            ),
-            (
-                "a declared contract the launch rejects falls through to the alias",
-                "acme-wrapper",
-                "[session.agent_execution_as]\ncorp = \"claude\"\n",
-                "codex",
-                ".codex/hooks.json",
-            ),
-            (
-                "a namespaced wrapper honors the declared contract",
-                "acme-wrapper",
-                "[session.agent_execution_as]\ncorp = \"claude\"\n\
-                 [session.agent_config_dir]\ncorp = \"CORPDIR\"\n",
-                "claude",
-                "CORPDIR/settings.json",
-            ),
-        ];
-
-        for (label, command, extra, expected_agent, expected_file) in cases {
-            write_profile(
-                "disclosed-agent",
-                &format!(
-                    "[session.custom_agents]\ncorp = \"{command}\"\n\n\
-                     [session.agent_detect_as]\ncorp = \"codex\"\n\n{extra}"
-                )
-                .replace("CORPDIR", &corpdir.display().to_string()),
-            );
-            let config =
-                crate::session::config::profile_config::resolve_config_or_warn("disclosed-agent");
-            let session = &config.session;
-            let agent = host_hook_agent("corp", &session.launch_command_for("corp"), session);
-            assert_eq!(
-                agent.map(|agent| agent.name),
-                Some(expected_agent),
-                "{label}"
-            );
-
-            let disclosure = host_hook_disclosure("corp", agent.expect("resolved"), &config);
-            let disclosed = disclosure.settings_paths.join(" ");
-            let expected = expected_file.replace("CORPDIR", &corpdir.display().to_string());
-            assert!(
-                disclosed.ends_with(&expected),
-                "{label}: disclosed {disclosed}"
-            );
-        }
-    }
-
     /// A repository may set `session.agent_detect_as`, and the launcher's
     /// agent comes from the repo-merged config. The disclosure must read
     /// the same layer, or it describes a different agent than the one that
@@ -2169,40 +1701,6 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn identity_hooks_remain_when_agent_hooks_are_disabled() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let profile_dir = crate::session::get_profile_dir("identity-only-hooks").unwrap();
-        let custom_config = tmp.path().join("cursor-custom");
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!(
-                "[session]\nagent_hooks = false\nagent_config_dir = {{ cursor = \"{}\" }}\n",
-                custom_config.display()
-            ),
-        )
-        .unwrap();
-
-        acknowledge_hooks();
-        let mut inst = hook_inst("cursor");
-        inst.source_profile = "identity-only-hooks".to_string();
-        inst.install_agent_hooks(crate::agents::get_agent("cursor"));
-
-        let hooks_path = custom_config.join("hooks.json");
-        let hooks: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        let entries = hooks["hooks"]["beforeSubmitPrompt"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("conversation-id-or-session-id"));
-        assert!(!tmp.path().join(".cursor/hooks.json").exists());
-    }
-
     // The host pre-trust is opt-in and host-only. Both gates are what stop it
     // writing into the user's real agent config, so both need a test.
     #[test]
@@ -2244,213 +1742,6 @@ mod tests {
                 expected,
                 "profile={profile}: host trust record presence"
             );
-        }
-    }
-
-    // Exactly one writer per origin: the bundled Claude fallback writes the
-    // record by name, byte for byte what the built-in entry wrote, while a
-    // declaration taking over `claude` writes only its own table, or nothing.
-    #[test]
-    #[serial_test::serial]
-    fn claude_host_trust_has_one_writer_per_origin() {
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        crate::session::config::update_config(|config| {
-            config.session.pre_trust_agent_folders = true;
-        })
-        .unwrap();
-        let project = tmp.path().join("repo");
-        std::fs::create_dir_all(&project).unwrap();
-        let project_path = std::fs::canonicalize(&project).unwrap();
-        let project_path = project_path.to_str().unwrap();
-        let record = tmp.path().join(".claude.json");
-        let trust = || {
-            let mut inst = tool_instance("claude", project_path);
-            inst.with_hook_agent(|this, agent| {
-                let agent = agent.expect("claude resolves");
-                this.ensure_host_folder_trust(Some(agent));
-                (
-                    crate::agents::is_native(agent),
-                    crate::agents::declared_trust(agent).is_some(),
-                )
-            })
-        };
-
-        let expected = tmp.path().join("expected.json");
-        crate::hooks::trust_claude_project(
-            &expected,
-            project_path,
-            crate::hooks::SymlinkPolicy::Follow,
-        )
-        .unwrap();
-        assert_eq!(trust(), (true, false));
-        assert_eq!(
-            std::fs::read(&record).unwrap(),
-            std::fs::read(&expected).unwrap()
-        );
-        std::fs::remove_file(&record).unwrap();
-
-        // A custom agent named `claude` resolves to the same native identity.
-        crate::session::config::update_config(|config| {
-            config
-                .session
-                .custom_agents
-                .insert("claude".into(), "my-claude".into());
-        })
-        .unwrap();
-        assert_eq!(trust(), (true, false));
-        assert_eq!(
-            std::fs::read(&record).unwrap(),
-            std::fs::read(&expected).unwrap()
-        );
-        std::fs::remove_file(&record).unwrap();
-        crate::session::config::update_config(|config| {
-            config.session.custom_agents.remove("claude");
-        })
-        .unwrap();
-
-        let manifest = |trust: &str| {
-            format!(
-                "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-                 api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-                 command = \"claude-next\"\n[agent_integrations.launch]\n\
-                 oneshot_flag = \"-p\"\n{trust}"
-            )
-        };
-        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest(""));
-        assert_eq!(trust(), (false, false));
-        assert!(
-            !record.exists(),
-            "a takeover without a table writes nothing"
-        );
-
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            &manifest(
-                "[agent_integrations.trust]\nfile = \".claude-next.json\"\n\
-                 location = \"config_dir_or_home\"\npointer = \"/projects/{path}/trusted\"\n\
-                 value = true\nsandbox = \"always\"\n",
-            ),
-        );
-        assert_eq!(trust(), (false, true));
-        assert!(
-            !record.exists(),
-            "a declared table replaces the native record"
-        );
-        let declared: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(tmp.path().join(".claude-next.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(declared["projects"][project_path]["trusted"], true);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn launch_hooks_run_without_title_or_lifecycle_flocks() {
-        if !crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        acknowledge_hooks();
-
-        for restart in [false, true] {
-            let label = if restart { "restart" } else { "start" };
-            let profile = format!("lifecycle-hook-{label}");
-            let ready = temp.path().join(format!("{label}-ready"));
-            let release = temp.path().join(format!("{label}-release"));
-            let hook = format!(
-                ": > {}; while [ ! -e {} ]; do sleep 0.01; done",
-                super::shell_escape(&ready.to_string_lossy()),
-                super::shell_escape(&release.to_string_lossy()),
-            );
-            crate::session::config::update_config(|global| {
-                global.hooks.on_launch = vec![hook];
-            })
-            .unwrap();
-
-            let storage = crate::session::storage::Storage::new_unwatched(&profile).unwrap();
-            let title = format!("lifecycle hook {label}");
-            let mut instance = Instance::new(&title, temp.path().to_str().unwrap());
-            instance.source_profile = profile.clone();
-            instance.command = "sleep 30".to_string();
-            storage
-                .update(|instances, _groups| {
-                    instances.push(instance.clone());
-                    Ok(())
-                })
-                .unwrap();
-            if restart {
-                instance
-                    .tmux_session()
-                    .unwrap()
-                    .create(temp.path().to_str().unwrap(), Some("sleep 30"), &profile)
-                    .unwrap();
-            }
-
-            let (launch_tx, launch_rx) = std::sync::mpsc::channel();
-            let launch = std::thread::spawn(move || {
-                let result = if restart {
-                    instance.restart_with_size_opts(None, false).map(|_| ())
-                } else {
-                    instance.start_with_size_opts(None, false).map(|_| ())
-                };
-                launch_tx.send((result, instance)).unwrap();
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while !ready.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert!(ready.exists(), "{label} hook did not start");
-
-            let lock_storage = crate::session::storage::Storage::new_unwatched(&profile).unwrap();
-            let id = storage.load().unwrap()[0].id.clone();
-            let release_for_lock = release.clone();
-            let (title_tx, title_rx) = std::sync::mpsc::channel();
-            let (lock_tx, lock_rx) = std::sync::mpsc::channel();
-            let lock = std::thread::spawn(move || {
-                let title_guard = crate::session::storage::acquire_session_title_lock(&id).unwrap();
-                title_tx.send(()).unwrap();
-                let lifecycle_guard = lock_storage.acquire_instance_lifecycle_lock(&id).unwrap();
-                drop(lifecycle_guard);
-                drop(title_guard);
-                std::fs::write(release_for_lock, b"release").unwrap();
-                lock_tx.send(()).unwrap();
-            });
-            let title_acquired = title_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .is_ok();
-            let both_acquired = title_acquired
-                && lock_rx
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .is_ok();
-            if !both_acquired {
-                std::fs::write(&release, b"release").unwrap();
-            }
-
-            let (result, instance) = launch_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
-            launch.join().unwrap();
-            lock.join().unwrap();
-            let _ = instance.tmux_session().unwrap().kill();
-            assert!(
-                title_acquired,
-                "{label} hook ran while the title mutation flock was held"
-            );
-            assert!(
-                both_acquired,
-                "{label} hook ran while the lifecycle flock was held"
-            );
-            result.unwrap();
         }
     }
 
@@ -2550,13 +1841,6 @@ mod tests {
                 assert_eq!(stored.status, parked, "{label}");
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn sandbox_login_gate_tmux_launch_fails_before_the_runtime() {
-        tmux_launch_is_refused_before_the_runtime(None);
     }
 
     /// With an unresolved `before_start` hook that supplies no auth route, a restart still
@@ -2684,46 +1968,6 @@ mod tests {
     }
 
     #[test]
-    fn host_launch_env_prefix_adds_identity_only_for_hooks() {
-        for agent in ["codex", "hermes", "settl", "claude", "kiro", "kimi"] {
-            let binary = crate::agents::get_agent(agent).unwrap().binary;
-            for program in [None, Some(binary)] {
-                assert_eq!(
-                    host_launch_env_prefix(
-                        "work",
-                        "abc123",
-                        crate::agents::get_agent(agent),
-                        program
-                    ),
-                    expected_status_prefix("work", "abc123", agent)
-                );
-            }
-        }
-        assert_eq!(
-            host_launch_env_prefix("work", "abc123", crate::agents::get_agent("opencode"), None),
-            ""
-        );
-    }
-
-    /// A renamed launch (`company-codex` running Codex) tells the identity hook its name, so the
-    /// hook's ancestor walk counts the outer agent and refuses a nested `codex exec`.
-    #[test]
-    fn host_launch_env_prefix_names_a_renamed_launched_program() {
-        let prefix = host_launch_env_prefix(
-            "work",
-            "abc123",
-            crate::agents::get_agent("codex"),
-            Some("company-codex"),
-        );
-        let expected = format!(
-            "AOE_AGENT_BIN={} AOE_AGENT_PROGRAM={} ",
-            shell_escape("codex"),
-            shell_escape("company-codex")
-        );
-        assert!(prefix.ends_with(&expected), "{prefix}");
-    }
-
-    #[test]
     #[serial_test::serial]
     fn disabling_agent_hooks_removes_stale_aoe_entries_but_keeps_foreign_hooks() {
         // (agent, hooks file, native config written after install); codex also has its own
@@ -2765,55 +2009,6 @@ mod tests {
             assert!(content.contains("printf foreign"), "{tool}");
             assert!(!content.contains("aoe-hooks"), "{tool}");
             assert!(!inst.identity_publisher_launched, "{tool}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn declared_generic_agent_config_roots_win_for_guard_and_install() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let _env = EnvGuard::set(&[("HOME", tmp.path().as_os_str())]);
-        acknowledge_hooks();
-
-        for (tool, env_key, filename) in [
-            ("codex", "CODEX_HOME", "hooks.json"),
-            ("claude", "CLAUDE_CONFIG_DIR", "settings.json"),
-        ] {
-            let profile = format!("declared-root-{tool}");
-            let root = tmp.path().join(format!("custom-{tool}"));
-            let profile_dir = crate::session::get_profile_dir(&profile).unwrap();
-            std::fs::write(
-                profile_dir.join("config.toml"),
-                format!(
-                    r#"environment = ["{env_key}=/profile/ignored"]
-[session.agent_config_dir]
-{tool} = "{}"
-"#,
-                    root.display()
-                ),
-            )
-            .unwrap();
-
-            let mut inst = Instance::new(tool, "/tmp/test");
-            inst.tool = tool.to_string();
-            inst.detect_as = tool.to_string();
-            inst.source_profile = profile;
-            inst.pending_host_env = vec![
-                ("HOME".to_string(), "/runtime/ignored".to_string()),
-                (env_key.to_string(), "/runtime/ignored-config".to_string()),
-            ];
-            inst.ensure_disclosed_host_hook_path(crate::agents::get_agent(tool))
-                .unwrap();
-            inst.install_agent_hooks(crate::agents::get_agent(tool));
-
-            let path = root.join(filename);
-            assert!(
-                path.is_file(),
-                "missing declared hook path {}",
-                path.display()
-            );
-            assert!(std::fs::read_to_string(path).unwrap().contains("aoe-hooks"));
         }
     }
 }

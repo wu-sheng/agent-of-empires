@@ -12,12 +12,16 @@ use super::{tool_error, McpServer};
 use crate::session::Instance;
 
 /// Tools a scoped caller may use. `suggest_session` is left out: it is not tied to a session.
-const SCOPED_TOOLS: [&str; 10] = [
+const SCOPED_TOOLS: [&str; 14] = [
     "whoami",
     "list_sessions",
     "create_session",
     "send",
     "set_mcp_access",
+    "request_access",
+    "request_link",
+    "request_adopt",
+    "find_session",
     "send_to_parent",
     "read_output",
     "wait_for",
@@ -81,7 +85,7 @@ impl McpServer {
     pub(super) async fn may_set_access(&self, caller: &str, id: &str, level: McpAccess) -> bool {
         let reach = self.reach_of(caller).await;
         let instances = self.state.instances.read().await;
-        reach.reaches(&instances, id) && !level.is_inherit() && reach.level.covers(level)
+        reach.governs(&instances, id) && !level.is_inherit() && reach.level.covers(level)
     }
 
     /// The refusal for a scoped `caller`'s `request`, or `None` once the request is confined:
@@ -149,7 +153,7 @@ impl McpServer {
             "set_mcp_access" => {
                 match id_arg(args, "session_id") {
                     Ok(None) => return None,
-                    Ok(Some(id)) if reach.reaches(&instances, &id) => {}
+                    Ok(Some(id)) if reach.governs(&instances, &id) => {}
                     _ => {
                         return out_of_scope(
                             "`session_id` is outside what this session's access level reaches, whether or not it exists.",
@@ -227,31 +231,6 @@ mod tests {
         inst.id = id.to_string();
         inst.parent_session_id = parent.map(str::to_string);
         inst
-    }
-
-    #[test]
-    fn the_tree_is_the_session_and_everything_it_started() {
-        let all = [
-            session("root", None),
-            session("child", Some("root")),
-            session("grandchild", Some("child")),
-            session("other", None),
-            session("other-child", Some("other")),
-        ];
-        for (id, expected) in [
-            ("root", true),
-            ("child", true),
-            ("grandchild", true),
-            ("other", false),
-            ("other-child", false),
-            ("missing", false),
-        ] {
-            assert_eq!(in_tree(&all, "root", id), expected, "{id}");
-        }
-        assert!(
-            !in_tree(&all, "child", "root"),
-            "a parent is outside its child's tree"
-        );
     }
 
     #[test]

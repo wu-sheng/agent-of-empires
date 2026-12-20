@@ -21,9 +21,8 @@
 //      record-web-demo.mjs). Create the profile:
 //        $CLEAN "$AOE" profile create demo
 //   3. In $SB/home/.config/agent-of-empires/profiles/demo/config.toml, open
-//      new sessions in live mode with Claude Code:
+//      new sessions with Claude Code:
 //        [session]
-//        new_session_mode = "live_send"
 //        default_tool = "claude"
 //      Answer the first-run prompts once before recording: run
 //      `$CLEAN "$AOE" telemetry disable`, then open the TUI and skip the
@@ -100,12 +99,12 @@ for (let i = 0; i < 3; i++) {
 // === Create a Claude Code session (lands in live mode) ===
 await page.keyboard.press("n");
 await sleep(1300);
-// New Session dialog focus order: [Profile, when more than one profile
-// exists] -> Path -> Title. The dialog's Profile row is a "< name >" cycler
-// (the preview's "Profile:" line has no arrows). Leave Path at its default
-// (the project cwd); Tab to Title, name it, keep tool = claude.
-if (/Profile:\s*<\s/.test(await text())) await page.keyboard.press("Tab");
+// New Session focus order: Path, Profile (more than one profile), Agent (more
+// than one agent), Title. Profile and Agent draw as cyclers when they can change.
+const dialog = await text();
 await page.keyboard.press("Tab");
+if (/Profile:\s*<\s/.test(dialog)) await page.keyboard.press("Tab");
+if (/Agent:\s*(\[\d\]|●)\s/.test(dialog)) await page.keyboard.press("Tab");
 await page.keyboard.type("Claude Code", { delay: 45 });
 await sleep(700);
 await page.keyboard.press("Enter");

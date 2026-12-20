@@ -19,10 +19,14 @@ import {
 import {
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
+  QUEUE_CLEAR_PAUSE_KEY_PREFIX,
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
+  UNSENT_KEY_PREFIX,
   type PersistedEntry,
 } from "../../lib/acpStateStorage";
+import { newRandomId } from "../../lib/randomId";
+import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
 import { safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
@@ -34,10 +38,10 @@ function storageKey(sessionId: string): string {
 }
 
 /** A stored entry with a usable timestamp, or null when it is missing or corrupt. */
-function parseEntry(raw: string | null): PersistedEntry | null {
+function parseEntry<T extends { savedAt: number } = PersistedEntry>(raw: string | null): T | null {
   if (raw === null) return null;
   try {
-    const parsed = JSON.parse(raw) as PersistedEntry | null;
+    const parsed = JSON.parse(raw) as T | null;
     return parsed && typeof parsed.savedAt === "number" && !Number.isNaN(parsed.savedAt) ? parsed : null;
   } catch {
     return null;
@@ -90,6 +94,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
     state.inflightPromptIds.length > 0 ||
     state.restartInFlight ||
     state.restartFailure !== null ||
+    state.interactionError ||
     state.restartFailedStart ||
     state.retriedError !== null
       ? {
@@ -98,6 +103,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
           inflightPromptIds: [],
           restartInFlight: false,
           restartFailure: null,
+          interactionError: null,
           restartFailedStart: false,
           retriedError: null,
         }
@@ -118,6 +124,67 @@ interface PendingEntry {
 const pendingPrefix = (sessionId: string) => `${PENDING_KEY_PREFIX}${sessionId}:`;
 // Written when a tab confirms or removes a row, so a legacy transcript copy is never adopted again.
 const donePrefix = (sessionId: string) => `${PENDING_DONE_KEY_PREFIX}${sessionId}:`;
+const clearPausePrefix = (sessionId: string) => `${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`;
+
+interface QueueClearPause {
+  savedAt: number;
+  ids: readonly string[];
+}
+
+const pageQueueClearPauses = new Map<string, Map<string, QueueClearPause>>();
+
+function readQueueClearPause(key: string): QueueClearPause | null {
+  const pause = parseEntry<QueueClearPause>(window.localStorage.getItem(key));
+  return pause && Array.isArray(pause.ids) ? pause : null;
+}
+
+function queueClearPauses(sessionId: string): ReadonlyMap<string, QueueClearPause> | undefined {
+  try {
+    const pauses = new Map<string, QueueClearPause>();
+    for (const key of keysWithPrefix(clearPausePrefix(sessionId))) {
+      const pause = readQueueClearPause(key);
+      if (pause) pauses.set(key, pause);
+    }
+    if (pauses.size) pageQueueClearPauses.set(sessionId, pauses);
+    else pageQueueClearPauses.delete(sessionId);
+  } catch {
+    // Keep the last known scopes when storage becomes unreadable.
+  }
+  return pageQueueClearPauses.get(sessionId);
+}
+
+function removeQueueClearPauses(sessionId: string, keys: string[]): void {
+  const pauses = pageQueueClearPauses.get(sessionId);
+  for (const key of keys) pauses?.delete(key);
+  if (pauses?.size === 0) pageQueueClearPauses.delete(sessionId);
+  removePersisted(() => keys);
+}
+
+/** Keep each attempt's scope in one write, and give its owner a way to release it after a refusal. */
+export function persistQueueClearPause(sessionId: string, ids: readonly string[]): (() => void) | null {
+  const key = clearPausePrefix(sessionId) + newRandomId();
+  const pause: QueueClearPause = { savedAt: Date.now(), ids: [...ids] };
+  const body = JSON.stringify(pause);
+  const saved =
+    safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
+  if (!saved) return null;
+
+  const pauses = pageQueueClearPauses.get(sessionId) ?? new Map<string, QueueClearPause>();
+  pauses.set(key, pause);
+  pageQueueClearPauses.set(sessionId, pauses);
+  return () => removeQueueClearPauses(sessionId, [key]);
+}
+
+/** Only other tabs receive storage events. A successful Clear writes done marks before releasing its pause. */
+export function onQueueClearRelease(sessionId: string, release: (ids: readonly string[]) => void): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.newValue !== null || !event.key?.startsWith(clearPausePrefix(sessionId))) return;
+    const pause = parseEntry<QueueClearPause>(event.oldValue);
+    if (Array.isArray(pause?.ids)) release(pause.ids);
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
 
 function hasStored(key: string): boolean {
   try {
@@ -138,6 +205,31 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
     // Storage unavailable or corrupt.
   }
   return rows.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt));
+}
+
+export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
+  if (hasStored(donePrefix(sessionId) + id)) return true;
+  for (const pause of queueClearPauses(sessionId)?.values() ?? []) {
+    if (pause.ids.includes(id)) return true;
+  }
+  return false;
+}
+
+// Project saved pauses onto the strip without copying them into the stored drafts.
+export function withQueueClearPauses(sessionId: string, rows: QueuedPrompt[]): QueuedPrompt[] {
+  if (!rows.some((q) => q.pending)) return rows;
+  const pauses = queueClearPauses(sessionId);
+  if (!pauses) return rows;
+  const paused = new Set([...pauses.values()].flatMap((pause) => pause.ids));
+  return rows.map((q) => (q.pending && paused.has(q.id) ? { ...q, clearPending: true } : q));
+}
+
+function retireQueueClearPauses(sessionId: string): void {
+  const finished: string[] = [];
+  for (const [key, pause] of queueClearPauses(sessionId) ?? []) {
+    if (pause.ids.every((id) => hasStored(donePrefix(sessionId) + id))) finished.push(key);
+  }
+  removeQueueClearPauses(sessionId, finished);
 }
 
 // Rows with attachments are never persisted: their bytes would blow the quota.
@@ -174,6 +266,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   const ids = new Set(rows.map((q) => q.id));
   const written = writtenPendingText.get(sessionId);
   const known = new Set(ids);
+  let retired = false;
   try {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
@@ -182,6 +275,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
         known.add(id);
         continue;
       }
+      retired = true;
       window.localStorage.removeItem(pendingPrefix(sessionId) + id);
       written?.delete(id);
     }
@@ -190,12 +284,15 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored === row.text) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
+      // A row sent and then queued again under its id is unfinished again.
+      if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
       writePendingRow(sessionId, row);
     }
   } catch {
     // Storage unavailable.
   }
   knownPendingIds.set(sessionId, known);
+  if (retired) retireQueueClearPauses(sessionId);
 }
 
 /** The state with its unconfirmed rows taken from their own entries; the stored list never carries pending rows. */
@@ -224,6 +321,144 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
     else writePendingRow(sessionId, row);
   }
   return live;
+}
+
+// A Not sent or Not confirmed row (for a Not sent one, the only copy of its text) has its own entry like an unconfirmed
+// queued prompt, so a reload keeps it. Its attachments keep only their count: their bytes would blow the quota.
+interface LabelledEntry {
+  savedAt: number;
+  row: ActivityRow;
+}
+
+const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:`;
+const LABELLED_ROWS_CAP = 20;
+// Per session, the label this tab has stored for each row, so it removes only entries it wrote or read.
+const storedLabels = new Map<string, Map<string, string>>();
+
+const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
+
+function storedLabelledRow({
+  attachments,
+  unconfirmedMessage: _message,
+  restoredMessage: _restored,
+  ...row
+}: ActivityRow): ActivityRow {
+  const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
+  return notKept > 0 ? { ...row, attachmentsNotKept: notKept } : row;
+}
+
+function readLabelledRows(sessionId: string): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  try {
+    for (const k of keysWithPrefix(labelledPrefix(sessionId))) {
+      const parsed = parseEntry<LabelledEntry>(window.localStorage.getItem(k));
+      if (parsed?.row && labelOf(parsed.row) && Date.now() - parsed.savedAt <= STATE_TTL_MS) rows.push(parsed.row);
+    }
+  } catch {
+    // Storage unavailable or corrupt.
+  }
+  return rows.sort((a, b) => a.at.localeCompare(b.at));
+}
+
+// A row whose entry went past the cap: it stays on screen, unstored, and isn't written again.
+const CAPPED = "capped";
+
+/** Keeps the newest rows' entries; the oldest go past the cap. */
+function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
+  const rows = readLabelledRows(sessionId);
+  for (const row of rows.slice(0, Math.max(0, rows.length - LABELLED_ROWS_CAP))) {
+    window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
+    if (labels.has(row.id)) labels.set(row.id, CAPPED);
+  }
+}
+
+function syncLabelledRows(sessionId: string, state: AcpState): void {
+  if (typeof window === "undefined") return;
+  const stored = storedLabels.get(sessionId);
+  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null && !r.restored);
+  if (rows.length === 0 && !stored?.size) return;
+  const labels = new Map<string, string>();
+  try {
+    const live = new Set(rows.map((r) => r.id));
+    // Dismissed, or replaced by its server row. Tracked until its entry is gone, so a failed removal is retried.
+    for (const [id, label] of stored ?? []) {
+      if (live.has(id)) continue;
+      try {
+        window.localStorage.removeItem(labelledPrefix(sessionId) + id);
+      } catch {
+        labels.set(id, label);
+      }
+    }
+    let wrote = false;
+    for (const row of rows) {
+      const label = labelOf(row)!;
+      if (stored?.get(row.id) === CAPPED) {
+        labels.set(row.id, CAPPED);
+        continue;
+      }
+      if (stored?.get(row.id) !== label) {
+        const key = labelledPrefix(sessionId) + row.id;
+        const body = JSON.stringify({ savedAt: Date.now(), row: storedLabelledRow(row) } satisfies LabelledEntry);
+        // Left untracked when the write fails, so the next sync retries it.
+        if (
+          !(safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body)))
+        )
+          continue;
+        wrote = true;
+      }
+      labels.set(row.id, label);
+    }
+    if (wrote) capLabelledRows(sessionId, labels);
+  } catch {
+    // Storage unavailable.
+  }
+  storedLabels.set(sessionId, labels);
+}
+
+/** The Sessions with Structured view state stored in this browser. */
+export function storedAcpSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (const prefix of [STORAGE_KEY_PREFIX, SCROLL_KEY_PREFIX])
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length));
+    for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
+      // Row ids hold no colon; a Session id may.
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length, key.lastIndexOf(":")));
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
+/** Removes the stored state, scroll position, queued prompts, delivery marks, labelled rows and Clear pauses of
+ *  Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in
+ *  memory is left alone: it may be newer than the list of ids. */
+export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
+  for (const sessionId of new Set(storedAcpSessionIds()))
+    if (!sessionIds.has(sessionId) && !stateCache.has(sessionId) && !pendingPersist.has(sessionId))
+      clearAcpCache(sessionId);
+}
+
+/** The state with its stored labelled rows back in the transcript, dropping any Not confirmed one whose server row has landed. */
+function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
+  const rows = readLabelledRows(sessionId);
+  const labels = new Map<string, string>();
+  storedLabels.set(sessionId, labels);
+  if (rows.length === 0) return state;
+  const landed = new Set(
+    state.activity.flatMap((r) => (r.kind === "user_prompt" ? [r.id, ...(r.mergedPromptIds ?? [])] : [])),
+  );
+  const shown = new Set(state.optimisticRows.map((r) => r.id));
+  const back: ActivityRow[] = [];
+  for (const row of rows) {
+    if (landed.has(row.id) && !row.notSent) {
+      window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
+      continue;
+    }
+    labels.set(row.id, labelOf(row)!);
+    if (!shown.has(row.id)) back.push(row);
+  }
+  return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;
 }
 
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
@@ -271,8 +506,11 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.
-    const loaded = adoptPendingRows(sessionId, withStoredPendingRows(sessionId, base ?? emptyAcpState()));
-    if (!base && loaded.queuedPrompts.length === 0) return undefined;
+    const loaded = withStoredLabelledRows(
+      sessionId,
+      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, base ?? emptyAcpState())),
+    );
+    if (!base && loaded.queuedPrompts.length === 0 && loaded.optimisticRows.length === 0) return undefined;
     return reopenState(normaliseTurnState(loaded));
   } catch {
     return undefined;
@@ -297,6 +535,7 @@ export function sweepExpiredStorage(): void {
     persistedKeys,
     () => keysWithPrefix(PENDING_KEY_PREFIX),
     () => keysWithPrefix(PENDING_DONE_KEY_PREFIX),
+    () => keysWithPrefix(UNSENT_KEY_PREFIX),
   ]) {
     removePersisted(() =>
       keys().filter((k) => {
@@ -305,6 +544,21 @@ export function sweepExpiredStorage(): void {
       }),
     );
   }
+  removePersisted(() =>
+    keysWithPrefix(QUEUE_CLEAR_PAUSE_KEY_PREFIX).filter((key) => {
+      const pause = readQueueClearPause(key);
+      if (!pause) return true;
+      if (now - pause.savedAt <= STATE_TTL_MS) return false;
+      const sessionId = key.slice(QUEUE_CLEAR_PAUSE_KEY_PREFIX.length, key.lastIndexOf(":"));
+      const cachedRows = parseEntry(window.localStorage.getItem(storageKey(sessionId)))?.state?.queuedPrompts;
+      // A draft edit can outlive the original pause, including when the transcript holds the only copy.
+      return pause.ids.every(
+        (id) =>
+          !hasStored(pendingPrefix(sessionId) + id) &&
+          !(Array.isArray(cachedRows) && cachedRows.some((row) => row?.pending && row.id === id)),
+      );
+    }),
+  );
 }
 
 function lruInsert(sessionId: string, value: AcpState): void {
@@ -376,6 +630,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 export function cacheSet(sessionId: string, value: AcpState): void {
   lruInsert(sessionId, value);
   syncPendingRows(sessionId, value);
+  syncLabelledRows(sessionId, value);
   schedulePersist(sessionId, value);
   notifyStateListeners(sessionId);
 }
@@ -461,17 +716,27 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.clear();
     knownPendingIds.clear();
     writtenPendingText.clear();
+    storedLabels.clear();
+    pageQueueClearPauses.clear();
     removePersisted(persistedKeys);
     removePersisted(() => keysWithPrefix(PENDING_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(UNSENT_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(QUEUE_CLEAR_PAUSE_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(SCROLL_KEY_PREFIX));
   } else {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
     writtenPendingText.delete(sessionId);
+    storedLabels.delete(sessionId);
+    pageQueueClearPauses.delete(sessionId);
     removePersisted(() => [
       storageKey(sessionId),
       ...keysWithPrefix(pendingPrefix(sessionId)),
+      ...keysWithPrefix(labelledPrefix(sessionId)),
       ...keysWithPrefix(donePrefix(sessionId)),
+      ...keysWithPrefix(clearPausePrefix(sessionId)),
+      SCROLL_KEY_PREFIX + sessionId,
     ]);
   }
 }

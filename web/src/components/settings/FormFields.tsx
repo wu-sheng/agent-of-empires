@@ -32,23 +32,26 @@ function FieldShell({
   );
 }
 
-/** Edits a local draft while focused and commits on blur, so typing never fights the saved value. */
+/** Edits a local draft from focus or typing until it commits, so typing never fights the saved value. */
 function useDraft(value: string, onCommit: (draft: string) => void) {
   const [local, setLocal] = useState(value);
-  const [focused, setFocused] = useState(false);
+  const [editing, setEditing] = useState(false);
 
-  if (!focused && local !== value) setLocal(value);
+  if (!editing && local !== value) setLocal(value);
 
   const commit = () => {
     onCommit(local);
-    setFocused(false);
+    setEditing(false);
   };
   return {
     commit,
     props: {
       value: local,
-      onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
-      onFocus: () => setFocused(true),
+      onChange: (e: { target: { value: string } }) => {
+        setLocal(e.target.value);
+        setEditing(true);
+      },
+      onFocus: () => setEditing(true),
       onBlur: commit,
     },
   };
@@ -60,12 +63,15 @@ export function CollapsibleSection({
   badge,
   children,
   defaultOpen = false,
+  onToggle,
 }: {
   title: string;
   subtitle?: string;
   badge?: string;
   children: React.ReactNode;
   defaultOpen?: boolean;
+  /** Lets a parent restore the fold after it unmounts it. */
+  onToggle?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -73,7 +79,10 @@ export function CollapsibleSection({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setOpen(!open);
+          onToggle?.(!open);
+        }}
         className="flex items-center justify-between w-full min-h-12 px-4 py-3 hover:bg-surface-700/30 cursor-pointer transition-colors text-left"
       >
         <div className="flex items-center gap-2">
@@ -142,12 +151,14 @@ export function ToggleField({
   description,
   checked,
   onChange,
+  disabled,
   row,
 }: {
   label: string;
   description?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  disabled?: boolean;
   row?: RowLabel;
 }) {
   const toggle = (
@@ -155,10 +166,11 @@ export function ToggleField({
       type="button"
       role="switch"
       aria-checked={checked}
+      disabled={disabled}
       {...(row ? rowInputProps(row) : { "aria-label": label })}
       onClick={() => onChange(!checked)}
       // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row.
-      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer ${checked ? "bg-brand-600" : "bg-surface-600"}`}
+      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
     >
       <span
         className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
@@ -186,6 +198,7 @@ export function TextField({
   mono,
   multiline,
   row,
+  onDraft,
 }: {
   label: string;
   description?: string;
@@ -195,10 +208,26 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
+  /** Called with the text the field shows while it is being edited, and with null when it shows the saved value. */
+  onDraft?: (draft: string | null) => void;
 }) {
   const draft = useDraft(value, (next) => {
+    onDraft?.(null);
     if (next !== value) onChange(next);
   });
+  const inputProps = onDraft
+    ? {
+        ...draft.props,
+        onChange: (e: { target: { value: string } }) => {
+          draft.props.onChange(e);
+          onDraft(e.target.value);
+        },
+        onFocus: () => {
+          draft.props.onFocus();
+          onDraft(draft.props.value);
+        },
+      }
+    : draft.props;
 
   const cls = `${CONTROL} placeholder:text-text-dim ${FOCUS} ${mono ? "font-mono" : ""}`;
   return (
@@ -206,7 +235,7 @@ export function TextField({
       {multiline ? (
         <textarea
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
               e.preventDefault();
@@ -221,7 +250,7 @@ export function TextField({
         <input
           type="text"
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e)) draft.commit();
           }}

@@ -48,7 +48,7 @@ export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Wor
 /** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
-  if (panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
+  if (panel !== "Profile" && panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
   if (panel === "Project" || panel === "Agent") {
     await w.getByTestId(`wizard-${panel.toLowerCase()}-row`).click();
   } else if (panel === "Worktree" || panel === "Sandbox") {
@@ -125,16 +125,12 @@ export function sessionStub(overrides: Record<string, unknown> = {}) {
 export interface WizardMockOptions {
   servedProfile?: string;
   agents?: unknown[];
-  /** Per-profile agent lists keyed by the `?profile=` query param. */
-  profileAgents?: Record<string, unknown[]>;
   profiles?: unknown[];
   /** Default `/api/settings` body; `worktree.enabled` drives the "Create a worktree" default (#2423). */
   settings?: Record<string, unknown>;
   /** Per-profile settings keyed by the `?profile=` query param. */
   profileSettings?: Record<string, Record<string, unknown>>;
   docker?: boolean;
-  /** `/api/settings/schema` body; served when Settings opens and cached per page load. */
-  schema?: unknown[];
   /** `/api/groups` body. */
   groups?: unknown[];
   projects?: unknown[];
@@ -159,7 +155,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
     const profile = new URL(r.request().url()).searchParams.get("profile");
     return r.fulfill({ json: (profile && opts.profileSettings?.[profile]) || opts.settings || {} });
   });
-  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: opts.schema ?? [] }));
+  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: [] }));
   await page.route("**/api/profiles", (r) =>
     r.fulfill({ json: opts.profiles ?? [{ name: "default", is_default: true }] }),
   );
@@ -171,10 +167,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
   await page.route("**/api/groups**", (r) => r.fulfill({ json: opts.groups ?? [] }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (r) => {
-      const profile = new URL(r.request().url()).searchParams.get("profile");
-      return r.fulfill({ json: (profile && opts.profileAgents?.[profile]) || opts.agents || [CLAUDE_AGENT] });
-    },
+    (r) => r.fulfill({ json: opts.agents ?? [CLAUDE_AGENT] }),
   );
   await page.route("**/api/sessions/creation-trust", (r) =>
     r.fulfill({ json: opts.creationTrustReview ?? DEFAULT_CREATION_TRUST_REVIEW }),

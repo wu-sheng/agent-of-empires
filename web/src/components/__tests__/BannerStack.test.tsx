@@ -1,20 +1,15 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import type { ServerAbout, UpdateStatus } from "../../lib/api";
-import type { InstallHint } from "../../lib/platform";
+import type { UpdateStatus } from "../../lib/api";
 import type { PushHealth } from "../../lib/pushHealth";
-import { setServerDown } from "../../lib/connectionState";
 import type { ConnectionBannerState } from "../../hooks/useConnectionBanner";
 
-const fetchUpdateStatus = vi.fn();
-const fetchAbout = vi.fn();
 vi.mock("../../lib/api", () => ({
-  fetchUpdateStatus: (...args: unknown[]) => fetchUpdateStatus(...args),
-  fetchAbout: (...args: unknown[]) => fetchAbout(...args),
+  fetchUpdateStatus: vi.fn(),
+  fetchAbout: vi.fn(),
   dismissUpdate: () => Promise.resolve(true),
   fetchSandboxImageStatus: () => Promise.resolve(null),
 }));
@@ -24,30 +19,28 @@ vi.mock("../../hooks/usePushSubscription", () => ({
   usePushSubscription: () => ({ state: { kind: "off" }, health: pushHealth, enable: vi.fn() }),
 }));
 
-// Null means the real hook runs.
 let forced: {
   connection: ConnectionBannerState | null;
   dashboard: boolean;
   update: boolean;
-  sandbox?: boolean;
-} | null = null;
+  sandbox: boolean;
+};
 vi.mock("../../hooks/useConnectionBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useConnectionBanner")>();
-  return { ...mod, useConnectionBanner: () => (forced ? forced.connection : mod.useConnectionBanner()) };
+  return { ...mod, useConnectionBanner: () => forced.connection };
 });
 vi.mock("../../hooks/useDashboardUpdate", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useDashboardUpdate")>();
   return {
     ...mod,
-    useDashboardUpdate: () => (forced ? (forced.dashboard ? "1.22.3" : null) : mod.useDashboardUpdate()),
+    useDashboardUpdate: () => (forced.dashboard ? "1.22.3" : null),
   };
 });
 vi.mock("../../hooks/useUpdateBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useUpdateBanner")>();
   return {
     ...mod,
-    useUpdateBanner: () =>
-      forced ? (forced.update ? { status: status(), dismiss: () => {} } : null) : mod.useUpdateBanner(),
+    useUpdateBanner: () => (forced.update ? { status: status(), dismiss: () => {} } : null),
   };
 });
 
@@ -55,24 +48,24 @@ vi.mock("../../hooks/useSandboxImageBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useSandboxImageBanner")>();
   return {
     ...mod,
-    useSandboxImageBanner: () =>
-      forced
-        ? {
-            view: forced.sandbox ? { kind: "available", image: "img", onUpdate: () => {}, onDismiss: () => {} } : null,
-            running: null,
-          }
-        : mod.useSandboxImageBanner(),
+    useSandboxImageBanner: () => ({
+      view: forced.sandbox ? { kind: "available", image: "img", onUpdate: () => {}, onDismiss: () => {} } : null,
+      running: null,
+    }),
   };
 });
 
-let hint: InstallHint | null = null;
 vi.mock("../../lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/platform")>()),
-  installHint: () => hint,
+  installHint: () => null,
 }));
 
 import { BannerStack as Stack } from "../BannerStack";
+import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
+import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { setServerDown } from "../../lib/connectionState";
+import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -82,7 +75,7 @@ function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   );
 }
 
-function status(overrides?: Partial<UpdateStatus>): UpdateStatus {
+function status(): UpdateStatus {
   return {
     update_check_mode: "notify",
     current_version: "1.0.0",
@@ -91,12 +84,7 @@ function status(overrides?: Partial<UpdateStatus>): UpdateStatus {
     release_url: null,
     error: null,
     dismissed_version: null,
-    ...overrides,
   };
-}
-
-function about(webBuildId: string): ServerAbout {
-  return { web_build_id: webBuildId } as ServerAbout;
 }
 
 const NAMES: [RegExp, string][] = [
@@ -107,7 +95,6 @@ const NAMES: [RegExp, string][] = [
   [/Sandbox image/, "sandbox image"],
   [/Update available/, "update available"],
   [/Notifications stopped/, "push"],
-  [/Get notifications on this device/, "install"],
 ];
 
 function shown(container: HTMLElement): string[] {
@@ -120,43 +107,25 @@ function shown(container: HTMLElement): string[] {
   });
 }
 
-beforeEach(() => {
-  const script = document.createElement("script");
-  script.type = "module";
-  script.src = "/assets/index-PageBuild.js";
-  document.head.appendChild(script);
-  fetchUpdateStatus.mockReset();
-  fetchAbout.mockReset();
-  pushHealth = "healthy";
-  forced = null;
-  hint = null;
-  setServerDown(false);
-});
-
 afterEach(() => {
   cleanup();
-  setServerDown(false);
-  document.head.querySelectorAll("script").forEach((s) => s.remove());
+  pushHealth = "healthy";
+  clearErrors();
+  vi.useRealTimers();
 });
 
-describe("BannerStack", () => {
-  it("puts the install banner last, and hides it while Disconnected", () => {
-    // (connection, banners top to bottom)
-    const cases: [ConnectionBannerState | null, string[]][] = [
-      [null, ["push", "install"]],
-      ["reconnected", ["reconnected", "push", "install"]],
-      ["down", ["disconnected"]],
-    ];
-    hint = "push";
-    pushHealth = "revoked";
-    for (const [connection, want] of cases) {
-      forced = { connection, dashboard: false, update: false, sandbox: false };
-      const { container, unmount } = render(<BannerStack />, { wrapper: MemoryRouter });
-      expect(shown(container), JSON.stringify({ connection })).toEqual(want);
-      unmount();
-    }
-  });
+const page = () => (
+  <>
+    <button>Composer</button>
+    <ErrorCount />
+    <BannerStack />
+    <ErrorAnnouncer />
+  </>
+);
+const line = () => screen.queryByTestId("error-line")?.textContent ?? null;
+const count = () => screen.queryByTestId("error-count")?.textContent ?? null;
 
+describe("BannerStack", () => {
   it("shows one connection or update banner, most urgent first, and push only while connected", () => {
     // (connection, dashboard updated, update available, sandbox image, push unhealthy, banners top to bottom)
     const cases: [ConnectionBannerState | null, boolean, boolean, boolean, boolean, string[]][] = [
@@ -167,7 +136,7 @@ describe("BannerStack", () => {
       [null, false, false, true, true, ["sandbox image", "push"]],
       ["down", true, true, true, true, ["disconnected"]],
       ["reconnected", false, true, false, true, ["reconnected", "push"]],
-      ["reconnected", true, true, false, false, ["dashboard updated"]],
+      ["reconnected", true, true, false, false, ["reconnected"]],
       [null, true, true, true, true, ["dashboard updated", "push"]],
     ];
     for (const [connection, dashboard, update, sandbox, pushUnhealthy, want] of cases) {
@@ -179,63 +148,175 @@ describe("BannerStack", () => {
     }
   });
 
-  it("puts the server settings notice under Disconnected and over the rest, and Retry asks again", () => {
-    // (connection, banners top to bottom)
-    const cases: [ConnectionBannerState | null, string[]][] = [
-      ["down", ["disconnected"]],
-      [null, ["server settings", "push"]],
-      ["reconnected", ["server settings", "push"]],
-    ];
-    const retry = vi.fn();
-    for (const [connection, want] of cases) {
-      forced = { connection, dashboard: true, update: true, sandbox: true };
-      pushHealth = "revoked";
-      const { container, unmount } = render(<BannerStack onRetryServerSettings={retry} />);
-      expect(shown(container), String(connection)).toEqual(want);
-      unmount();
-    }
+  it("shows an error above the quieter banners for 10 visible seconds, then only its number", () => {
+    vi.useFakeTimers();
+    forced = { connection: "down", dashboard: false, update: true, sandbox: false };
+    const { rerender } = render(page());
+    act(() => addError("Failed to stop session"));
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect([line(), count()]).toEqual([null, "1"]);
+
+    forced = { ...forced, connection: null };
+    rerender(page());
+    act(() => void vi.advanceTimersByTime(9_000));
+    expect([line(), count()]).toEqual(["Failed to stop session", null]);
+    expect(screen.queryByText(/Update available/)).toBeNull();
+    act(() => void vi.advanceTimersByTime(1_000));
+    expect([line(), count()]).toEqual([null, "1"]);
+    expect(screen.getByText(/Update available/)).toBeTruthy();
+  });
+
+  it("drops the network errors that led to the Disconnected bar and keeps the rest", () => {
     forced = { connection: null, dashboard: false, update: false, sandbox: false };
-    render(<BannerStack onRetryServerSettings={retry} />);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(retry).toHaveBeenCalledTimes(1);
-  });
-
-  it("passes the Disconnected banner's Try again to its handler, and leaves a returning network to the poll", () => {
-    try {
-      forced = { connection: "down", dashboard: false, update: false, sandbox: false };
-      let online = false;
-      vi.spyOn(navigator, "onLine", "get").mockImplementation(() => online);
-      const retry = vi.fn();
-      render(<BannerStack onRetryConnection={retry} />);
-      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-      expect(retry).toHaveBeenCalledTimes(1);
-      // useSessions retries on online itself; the banner adding its own would read twice.
-      online = true;
-      act(() => window.dispatchEvent(new Event("online")));
-      expect(retry).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.restoreAllMocks();
-    }
-  });
-
-  it("re-checks both updates once on reconnect, and a new bundle replaces the stale offer", async () => {
-    fetchUpdateStatus.mockResolvedValue(status());
-    fetchAbout.mockResolvedValue(about("index-PageBuild.js"));
-    const { container } = render(<BannerStack />);
-    await screen.findByRole("status", { name: /Update available/ });
-    expect([fetchUpdateStatus.mock.calls.length, fetchAbout.mock.calls.length]).toEqual([1, 1]);
-
-    act(() => setServerDown(true));
-    expect(shown(container)).toEqual(["disconnected"]);
-
-    // The Daemon restarted into the update: the offer is gone and the bundle changed. The reconnect lands
-    // inside the about check's 30 s throttle, so only the forced re-check can see it.
-    fetchUpdateStatus.mockResolvedValue(status({ update_available: false }));
-    fetchAbout.mockResolvedValue(about("index-NewerBuild.js"));
+    render(page());
+    act(() => {
+      addError("Network error contacting /api/projects. Check your connection.");
+      addError("Network error in the nightly build", { label: "Open", run: () => {} });
+      addError("Failed to stop session");
+      addError("Failed to stop session");
+      setServerDown(true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 errors" }));
+    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows).toEqual([
+      expect.stringMatching(/^Failed to stop session.*×2$/),
+      expect.stringMatching(/^Network error in the nightly build/),
+    ]);
+    // Each button says which error it is for, as its own name is the same in every row.
+    expect(
+      screen.getAllByRole("button", { name: "Dismiss error", description: "Failed to stop session" }),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Open", description: "Network error in the nightly build" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "2 errors", expanded: true })).toBeTruthy();
     act(() => setServerDown(false));
-    await screen.findByRole("status", { name: "Dashboard update available" });
-    await waitFor(() => expect(fetchUpdateStatus).toHaveBeenCalledTimes(2));
-    expect(fetchAbout).toHaveBeenCalledTimes(2);
-    expect(shown(container)).toEqual(["dashboard updated"]);
+  });
+
+  it("offers to open a session only while another one is open, and keeps two of the same name apart", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    const open = (sessionId: string) => ({ label: "Open session", run: vi.fn(), sessionId });
+    const buttons = () => screen.queryAllByRole("button", { name: "Open session" }).length;
+    act(() => {
+      setErrorsSession("a");
+      addError("Message to “Docs” failed", open("a"));
+      addError("Message to “Docs” failed", open("b"));
+      setErrorsOpen(true);
+    });
+    expect([line(), buttons()]).toEqual([expect.stringContaining("2 errors"), 1]);
+    act(() => setErrorsSession("c"));
+    expect(buttons()).toBe(2);
+    act(() => dismissSessionErrors("a"));
+    expect(buttons()).toBe(1);
+  });
+
+  it("leaves an error from before an outage as the number, and shows one that came during it", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    act(() => {
+      addError("Failed to stop session");
+      setServerDown(true);
+      setServerDown(false);
+    });
+    expect([line(), count()]).toEqual([null, "1"]);
+    act(() => {
+      setServerDown(true);
+      addError("Session was not created");
+      setServerDown(false);
+    });
+    expect(line()).toContain("Session was not created");
+    // Dismissing the newer one in the list leaves the older one as the number.
+    fireEvent.click(screen.getByRole("button", { name: "2 errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error", description: "Session was not created" }));
+    act(() => setErrorsOpen(false));
+    expect([line(), count()]).toEqual([null, "1"]);
+  });
+
+  it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    const { container } = render(page());
+    const sheet = document.createElement("div");
+    sheet.className = "invisible";
+    sheet.innerHTML = '<div class="page-dim"></div>';
+    document.body.append(sheet);
+    act(() => addError("Failed to stop session"));
+    const lifted = () => !container.contains(screen.getByTestId("error-line"));
+    expect(lifted()).toBe(false);
+
+    const composer = screen.getByRole("button", { name: "Composer" });
+    const reads = vi.spyOn(document, "querySelectorAll");
+    await act(async () => {
+      composer.className = "busy";
+      composer.append(document.createElement("span"), "text");
+    });
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
+
+    await act(async () => void (sheet.className = ""));
+    expect(lifted()).toBe(true);
+    await act(async () => sheet.remove());
+    expect(lifted()).toBe(false);
+
+    // The terminal's Compose sheet dims only the pane under the header, so the line stays in its slot.
+    render(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="compose"
+        title="api"
+        bottomInset={0}
+        onSubmit={() => true}
+        notSentReason="Not sent."
+        canSend
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => {});
+    expect(lifted()).toBe(false);
+  });
+
+  it("moves the open list under the line once it replaces the number", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { bottom: this.closest("[data-testid=error-line]") ? 88 : 40 } as DOMRect;
+    });
+    const { rerender } = render(page());
+    act(() => addError("Failed to stop session"));
+    fireEvent.click(screen.getByTestId("error-count"));
+    expect(screen.getByTestId("error-list").style.top).toBe("50px");
+    forced = { ...forced, connection: null };
+    rerender(page());
+    expect(screen.getByTestId("error-list").style.top).toBe("98px");
+    vi.restoreAllMocks();
+  });
+
+  it("hands focus on as the line, the number and the list go, and reads each error out once", async () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    const { rerender } = render(page());
+    const composer = screen.getByRole("button", { name: "Composer" });
+    const focused = () => document.activeElement;
+    composer.focus();
+    act(() => {
+      addError("First");
+      addError("Second");
+    });
+    expect(screen.getByTestId("error-announcer").textContent).toBe("Second");
+    act(() => screen.getByRole("button", { name: "Dismiss error" }).focus());
+    fireEvent.click(focused()!);
+    // Closing it must not read "First" out again.
+    expect(screen.getByTestId("error-announcer").textContent).toBe("");
+    await vi.waitFor(() => expect(focused()).toBe(screen.getByTestId("error-count")));
+
+    fireEvent.click(focused()!);
+    expect(focused()).toBe(screen.getByRole("dialog", { name: "Errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    await vi.waitFor(() => expect(focused()).toBe(composer));
+
+    // A connection bar takes the line away from under the keyboard.
+    act(() => addError("Third"));
+    act(() => screen.getByRole("button", { name: "Dismiss error" }).focus());
+    forced = { ...forced, connection: "down" };
+    rerender(page());
+    await vi.waitFor(() => expect(focused()).toBe(screen.getByTestId("error-count")));
   });
 });

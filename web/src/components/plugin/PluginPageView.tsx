@@ -1,14 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
-import {
-  fetchPluginUiState,
-  fetchPluginSessions,
-  invokePluginAction,
-  mintPluginPageTicket,
-  setSessionArchive,
-  trashSession,
-} from "../../lib/api";
+import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
+import { mintPluginPageTicket } from "../../lib/api";
 import {
   BRIDGE_VERSION,
   BridgeRefusal,
@@ -19,16 +12,27 @@ import {
   resolveRequest,
   themePayload,
   type BridgeCall,
+  type BridgeId,
+  type PageTabs as PageTabList,
 } from "../../lib/pluginBridge";
+import { ErrorCount } from "../ErrorBar";
+import { PageTabs } from "./PageTabs";
+import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
+import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
+import { setPluginPageTextFocused } from "../../lib/editingFocus";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { setSplitPaneSession } from "../../lib/splitPaneSession";
 import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
 interface Props {
@@ -40,7 +44,7 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
-  /** The split pane's session, kept by the dashboard so its docks follow it. */
+  /** The split pane's pending session, `?session=`; the pane may not show it, such as on a page without split view. */
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   /** The selected session's title and full view, or null when the dashboard does not know it. */
@@ -51,46 +55,88 @@ interface Props {
   banner?: ReactNode;
 }
 
-type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
-
-interface PageHost {
-  /** `newTab` opens the session page in a new browser tab, split view or not. */
-  openSession: (id: string, newTab: boolean) => void;
-  /** Resolves with the picked page item's id, or null. */
-  openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
-}
-
-const SPLIT_HEIGHT_KEY = "aoe-plugin-page-split-height";
+/** Where split view puts the session. Each side keeps its own size, per browser because it fits a screen. */
+const SPLIT_SIDES = {
+  below: {
+    storageKey: "aoe-plugin-page-split-height",
+    size: "height",
+    separator: "horizontal",
+    cursor: "row-resize",
+    growKey: "ArrowUp",
+    shrinkKey: "ArrowDown",
+  },
+  beside: {
+    storageKey: "aoe-plugin-page-split-width",
+    size: "width",
+    separator: "vertical",
+    cursor: "col-resize",
+    growKey: "ArrowLeft",
+    shrinkKey: "ArrowRight",
+  },
+} as const;
+type SplitSide = keyof typeof SPLIT_SIDES;
+// Narrower, two columns are too tight and the session goes below whatever the viewer chose.
+const BESIDE_MEDIA_QUERY = "(min-width: 1024px)";
 const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
 const SPLIT_STEP = 0.05;
+/** The pane header's buttons and some of its title, in pixels. */
+const MIN_BESIDE_WIDTH = 160;
 // A frame still loading after this is shown as failed rather than left blank.
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
-const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+const clampSplit = (f: number, min = MIN_SPLIT) => Math.round(Math.min(MAX_SPLIT, Math.max(min, f)) * 100) / 100;
 
-/** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
-function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
-  return bridgePush("context", { readOnly, cityhall, pluginId, pageId, bridgeVersion: BRIDGE_VERSION, link });
+function loadSplit(side: SplitSide): number {
+  const saved = parseFloat(safeGetItem(SPLIT_SIDES[side].storageKey) ?? "");
+  return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
+}
+
+/** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
+function navigateToSession(id: string) {
+  requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
+}
+
+interface PageContext {
+  readOnly: boolean;
+  cityhall: boolean;
+  pageUpdated: boolean;
+  pluginId: string;
+  pageId: string;
+  link: string | null;
+}
+
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
+function contextPush(context: PageContext) {
+  return bridgePush("context", {
+    ...context,
+    bridgeVersion: BRIDGE_VERSION,
+    inputBridge: true,
+    headerTabs: true,
+    inlineMedia: true,
+    workerRequests: true,
+  });
 }
 
 /** Sends a `context` push on the open port unless the page already has these modes. */
 function pushChangedModes(
   port: { current: MessagePort | null },
   pushed: { current: string | null },
-  context: { readOnly: boolean; cityhall: boolean; pluginId: string; pageId: string; link: string | null },
+  context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
-  const { readOnly, cityhall, pluginId, pageId, link } = context;
-  port.current.postMessage(contextPush(readOnly, cityhall, pluginId, pageId, link));
+  port.current.postMessage(contextPush(context));
 }
 
 function closePort(port: { current: MessagePort | null }) {
   port.current?.close();
   port.current = null;
+  setPluginPageTextFocused(null);
+  // The frame is gone, so a finger still down will not deliver touchend.
+  feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
 }
 
 function newNonce(): string {
@@ -98,52 +144,49 @@ function newNonce(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
-  switch (call.method) {
-    case "ready":
-      return null;
-    case "sessions.list": {
-      const reply = await fetchPluginSessions(pluginId);
-      if (!reply) throw new Error("sessions unavailable");
-      return reply.sessions;
-    }
-    case "plugins.uiState": {
-      const reply = await fetchPluginUiState();
-      if (!reply) throw new Error("ui state unavailable");
-      return reply;
-    }
-    case "action": {
-      // Always the frame's own plugin: a page can never reach another plugin's worker.
-      const reply = await invokePluginAction(pluginId, call.action, call.sessionId, call.params);
-      if (!reply) throw new Error("action refused");
-      return reply;
-    }
-    case "openSession":
-      host.openSession(call.sessionId, call.newTab);
-      return null;
-    // Null, not the session row, which is wider than the summary sessions.list hands a page.
-    case "session.archive":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
-      return null;
-    case "session.trash":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
-      return null;
-    case "session.contextMenu": {
-      await requireListed(pluginId, call.sessionId);
-      const { sessionId, x, y, items } = call;
-      return host.openMenu({ sessionId, x, y, items });
-    }
-  }
+function clampTo(n: number, max: number) {
+  return Math.min(Math.max(n, 0), Math.max(0, max));
 }
 
-/** Only an exact id from sessions.list, which is scoped to the plugin host's profile, reaches the lifecycle API. */
-async function requireListed(pluginId: string, sessionId: string) {
-  const reply = await fetchPluginSessions(pluginId);
-  if (!reply) throw new Error("sessions unavailable");
-  if (!reply.sessions.some((s) => s.id === sessionId)) {
-    throw new BridgeRefusal("invalid_params", `No session ${sessionId} in this profile.`);
+function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
+  switch (call.method) {
+    case "input.touch": {
+      if (!frame) return;
+      const rect = frame.getBoundingClientRect();
+      feedDrawerSwipe({
+        phase: call.phase,
+        x: rect.left + clampTo(call.x, rect.width),
+        y: rect.top + clampTo(call.y, rect.height),
+        time: call.time,
+        roomLeft: call.roomLeft,
+        roomRight: call.roomRight,
+        selection: call.selection,
+      });
+      return;
+    }
+    case "input.key":
+      // A page that is not the focused frame cannot type into the dashboard.
+      if (document.activeElement !== frame) return;
+      window.dispatchEvent(
+        new CustomEvent("aoe-page-key", {
+          detail: {
+            key: call.key,
+            code: call.code,
+            metaKey: call.meta,
+            ctrlKey: call.ctrl,
+            altKey: call.alt,
+            shiftKey: call.shift,
+            repeat: call.repeat,
+            typing: call.typing,
+          },
+        }),
+      );
+      return;
+    case "input.focus":
+      setPluginPageTextFocused(call.keyboard);
+      return;
+    default:
+      return;
   }
 }
 
@@ -169,12 +212,19 @@ export function PluginPageView({
   const [attempt, setAttempt] = useState(0);
   // Keyed by URL, not the page object, which a poll replaces whenever any plugin's pages change.
   const pageUrl = page?.url;
-  const [minted, setMinted] = useState<{ url: string; attempt: number; ok: boolean; nonce: string } | null>(null);
+  const [minted, setMinted] = useState<{
+    url: string;
+    attempt: number;
+    src: string | null;
+    nonce: string;
+    /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
+    revision?: string | null;
+    refused?: boolean;
+  } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by attempt, so a retry starts hidden and unexpired.
-  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
+  // Each keyed by its frame or attempt, so the next one starts hidden and unexpired.
+  const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
   const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const loaded = loadedAttempt === attempt;
   const stalled = stalledAttempt === attempt;
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
@@ -186,38 +236,71 @@ export function PluginPageView({
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
 
-  // Split view: the page's openSession fills a bottom pane instead of leaving the page.
   const wide = useIsWideViewport();
-  const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, false);
-  const splitOn = wide && splitPref;
+  const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
+  const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
+  const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const loaded = !!ticket && loadedNonce === ticket.nonce;
+  const revision = page?.revision;
+  // Without a revision the file could not be read, or the Daemon is an older one.
+  const pageUpdated = !!ticket?.revision && !!revision && ticket.revision !== revision;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
-  const framing = framed && !!ticket?.ok;
-  const split = splitOn && framed;
-  const shown = split ? selectedSessionId : null;
-  // Keyed by session, so a pane closed while maximized opens the next session in the split.
-  const [maximizedId, setMaximizedId] = useState<string | null>(null);
-  const maximized = shown !== null && maximizedId === shown;
-  const shownRef = useRef(shown);
-  const openSessionRef = useRef<(id: string) => void>(requestOpenSession);
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
+  const framing = framed && !!ticket?.src;
+  // Whether the page's openSession opens the split instead of leaving the page. The page is full size until it does.
+  const splitView = wide && !!page?.split_view && framed;
+  const shown = splitView ? selectedSessionId : null;
+  const [wantsMaximized, setMaximized] = useState(false);
+  const splitOpen = shown !== null;
+  const maximized = splitOpen && wantsMaximized;
+  const { keyboardHeight } = useMobileKeyboard();
+  // A session below the page is where the keyboard opens, and clears it by itself.
+  const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
+  const selectionRef = useRef({ sessionId: shown, splitView });
+  const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
-    openSessionRef.current = split ? onSelectSession : requestOpenSession;
-  }, [split, onSelectSession]);
-  // Off, whether toggled, on a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
+    openSessionRef.current = splitView
+      ? (id) => {
+          setMaximized(false);
+          onSelectSession(id);
+        }
+      : navigateToSession;
+  }, [splitView, onSelectSession]);
+  // On a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
   useEffect(() => {
-    // Narrowing and frame loss have no handler to do this in.
+    // Narrowing and frame loss have no handler to do this in; waiting for the first poll keeps a reload's `?session=`.
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (!split && selectedSessionId) onSelectSession(null);
-  }, [split, selectedSessionId, onSelectSession]);
-  useEffect(() => {
-    shownRef.current = shown;
-    port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
+    if (!splitView && selectedSessionId && pages !== null) onSelectSession(null);
+  }, [splitView, selectedSessionId, onSelectSession, pages]);
+  // Before paint, so the pane never renders without the dashboard's view of its session.
+  useLayoutEffect(() => {
+    setSplitPaneSession(shown);
+    return () => setSplitPaneSession(null);
   }, [shown]);
+  useEffect(() => {
+    selectionRef.current = { sessionId: shown, splitView };
+    port.current?.postMessage(bridgePush("selection", selectionRef.current));
+  }, [shown, splitView]);
+  // A split that closes with the focus inside leaves it on the body, so it goes back to the page.
+  useEffect(() => {
+    if (!splitOpen) return;
+    return () => {
+      if (document.activeElement === document.body) frameRef.current?.focus();
+    };
+  }, [splitOpen]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
-    () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
-    [readOnly, cityhall, pluginId, pageId],
+    () =>
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+      }),
+    [readOnly, cityhall, pageUpdated, pluginId, pageId],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -225,11 +308,21 @@ export function PluginPageView({
     port.current?.postMessage(bridgePush("link", { link }));
   }, [link]);
 
+  // The tabs the open channel asked for; closing it drops them.
+  const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const pickTab = (id: string) => {
+    setMaximized(false);
+    setTabs((list) => list && { ...list, selected: id });
+    port.current?.postMessage(bridgePush("tab", { id }));
+  };
+
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
   const [menuRequest, setMenuRequest] = useState<SessionMenuRequest | null>(null);
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
+    workerRequests: { running: 0 },
+    setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
@@ -249,23 +342,52 @@ export function PluginPageView({
     },
   }));
 
+  useEffect(
+    () =>
+      subscribeDrawerEngage(() => {
+        port.current?.postMessage(bridgePush("blur", {}));
+      }),
+    [],
+  );
+
   const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
     frameRef.current = frame;
     loads.current = 0;
     closePort(port);
+    setTabs(null);
   }, []);
 
-  // The frame load authenticates with the ticket this sets, so mint before rendering it.
+  const revisionRef = useRef(revision);
+  useEffect(() => {
+    revisionRef.current = revision;
+  }, [revision]);
+  const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    reloadRef.current = async (channel) => {
+      const src = pageUrl && (await mintPluginPageTicket(pageUrl));
+      if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
+      if (port.current !== channel) return;
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+      nonce.current = newNonce();
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+    };
+  }, [pageUrl, attempt, revision]);
+  // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    void mintPluginPageTicket(pageUrl).then((ok) => {
+    const revision = revisionRef.current;
+    void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, ok, nonce: nonce.current });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
     });
     return () => {
       cancelled = true;
+      // The ticket may work only once, so a plugin that comes back starts over.
+      setMinted(null);
+      setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
 
@@ -278,28 +400,45 @@ export function PluginPageView({
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
-    const grants = { capabilities: page.capabilities, readOnly, cityhall };
+    const grants = { capabilities: page.capabilities, readOnly, cityhall, origin: window.location.origin };
     const serve = (channel: MessagePort) => (e: MessageEvent) => {
       const call = parseRequest(e.data);
       if (!call) return;
+      const reply = (message: (id: BridgeId) => unknown) => {
+        if (call.id !== undefined) channel.postMessage(message(call.id));
+      };
       const resolved = resolveRequest(call, grants);
       if ("error" in resolved) {
-        channel.postMessage(bridgeError(call.id, resolved.error, resolved.message));
+        reply((id) => bridgeError(id, resolved.error, resolved.message));
+        return;
+      }
+      if (resolved.call.method.startsWith("input.")) {
+        // A header page has no session drawer. Feeding the swipe would still blur its field.
+        if (resolved.call.method !== "input.touch" || page.placement === "sidebar") {
+          applyInput(resolved.call, frameRef.current);
+        }
+        reply((id) => bridgeReply(id, null));
         return;
       }
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
+        workerRequests: host.workerRequests,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
+        setTabs: (list) => {
+          if (port.current === channel) host.setTabs(list);
+        },
+        pageUpdated,
+        reload: () => reloadRef.current(channel),
       };
       runCall(resolved.call, page.plugin_id, live).then(
-        (result) => channel.postMessage(bridgeReply(call.id, result)),
+        (result) => reply((id) => bridgeReply(id, result)),
         (e: unknown) =>
-          channel.postMessage(
+          reply((id) =>
             e instanceof BridgeRefusal
-              ? bridgeError(call.id, e.code, e.message)
-              : bridgeError(call.id, "failed", `${call.method} failed.`),
+              ? bridgeError(id, e.code, e.message)
+              : bridgeError(id, "failed", `${call.method} failed.`),
           ),
       );
     };
@@ -310,19 +449,38 @@ export function PluginPageView({
       const frame = frameRef.current?.contentWindow;
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
+      // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
+      if (req?.method === "signInFailed") {
+        setMinted((m) => m && { ...m, refused: true });
+        return;
+      }
       const channel = event.ports[0];
-      if (req?.method !== "ready" || !channel || !nonce.current || req.params.nonce !== nonce.current) return;
+      if (
+        req?.method !== "ready" ||
+        req.id === undefined ||
+        !channel ||
+        !nonce.current ||
+        req.params.nonce !== nonce.current
+      )
+        return;
       port.current = channel;
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));
       pushedModes.current = null;
-      pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+      });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
-      channel.postMessage(bridgePush("selection", { sessionId: shownRef.current }));
+      channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host]);
 
   useEffect(
     () =>
@@ -335,9 +493,10 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
-    if (loads.current === 1) setLoadedAttempt(attempt);
+    if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
+      setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
       setLost(true);
@@ -352,11 +511,14 @@ export function PluginPageView({
   let body = null;
   if (pages !== null && !page) {
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
-  } else if (page && ticket?.ok === false) {
+  } else if (page && ticket?.src === null) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
-  } else if (stalled) {
+  } else if (stalled || ticket?.refused) {
     body = (
-      <Empty title="This page did not load" detail="It took too long to answer.">
+      <Empty
+        title={stalled ? "This page did not load" : "This page could not sign in"}
+        detail={stalled ? "It took too long to answer." : "The server refused its sign-in."}
+      >
         <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
           Retry
         </button>
@@ -370,38 +532,45 @@ export function PluginPageView({
         </button>
       </Empty>
     );
-  } else if (page && ticket?.ok) {
+  } else if (page && ticket?.src) {
     body = (
       <SplitLayout
-        split={split}
+        side={side}
         maximized={maximized}
-        top={(dragging) => (
+        page={(dragging) => (
           <iframe
-            key={attempt}
+            key={ticket.nonce}
             ref={attachFrame}
             title={page.title}
-            src={`${page.url}#${ticket.nonce}`}
+            src={`${ticket.src}#${ticket.nonce}`}
             sandbox="allow-scripts allow-downloads"
+            // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
+            allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            // The hook leaves out the home indicator, which the frame reaches under.
+            style={
+              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
+            }
+            data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}
-        bottom={
-          shown ? (
+        session={
+          shown && (
             <SessionPane
               session={renderSession()}
+              side={side}
+              onToggleSide={roomForBeside && !maximized ? toggleBeside : null}
               maximized={maximized}
-              onToggleMaximized={() => setMaximizedId(maximized ? null : shown)}
-              onOpenFull={() => requestOpenSession(shown)}
+              onToggleMaximized={() => setMaximized(!maximized)}
+              onOpenFull={() => navigateToSession(shown)}
               onClose={() => onSelectSession(null)}
             />
-          ) : (
-            <Empty title="No session selected" detail="Open a session from the page to show it here." />
           )
         }
       />
@@ -413,7 +582,10 @@ export function PluginPageView({
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
-        split={wide ? { on: splitOn, toggle: toggleSplit } : null}
+        placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
+        wide={wide}
+        tabs={tabs?.tabs.length ? tabs : null}
+        onPickTab={pickTab}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -422,42 +594,49 @@ export function PluginPageView({
   );
 }
 
-/**
- * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title with the
- * split toggle in its middle; a phone gets a round back button beside a large title.
- */
+/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page uses the header
+ *  slot. The page's tabs take the place of its title, which TopBar hides where it draws that itself. Until the page
+ *  list arrives, it draws nothing. */
 function PageHeader({
   title,
   onBack,
-  split,
+  placement,
+  wide,
+  tabs,
+  onPickTab,
 }: {
   title: string;
   onBack: () => void;
-  split: { on: boolean; toggle: () => void } | null;
+  placement: "header" | "sidebar" | null;
+  wide: boolean;
+  tabs: PageTabList | null;
+  onPickTab: (id: string) => void;
 }) {
   const slot = useHeaderPageSlot();
+  const focusedTabRef = useRef<string | null>(null);
+  if (placement === null) return null;
+  const bar = tabs && (
+    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+  );
   if (slot) {
-    return split
-      ? createPortal(
-          <button
-            type="button"
-            onClick={split.toggle}
-            className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
-              split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
-            }`}
-            aria-label="Split view"
-            aria-pressed={split.on}
-            title="Split view"
+    return createPortal(
+      bar ??
+        (wide && placement === "sidebar" && (
+          <span
+            className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
+            title={title}
           >
-            <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
-          </button>,
-          slot,
-        )
-      : null;
+            {title}
+          </span>
+        )),
+      slot,
+    );
   }
+  if (placement === "sidebar") return null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
+        ref={pageBackRef}
         type="button"
         onClick={onBack}
         aria-label="Back"
@@ -465,86 +644,103 @@ function PageHeader({
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
-      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>
+      {bar ?? <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>}
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
     </div>
   );
 }
 
-/** The top pane stays at one tree position, so toggling the split never reloads the page frame. */
+/** Both panes keep their tree position, so opening, closing or moving the split never reloads the page frame, and
+ *  moving it never remounts the session. */
 function SplitLayout({
-  split,
+  side,
   maximized,
-  top,
-  bottom,
+  page,
+  session,
 }: {
-  split: boolean;
-  /** The session pane takes the whole height; the page stays mounted, hidden. */
+  side: SplitSide;
+  /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
-  top: (dragging: boolean) => ReactNode;
-  bottom: ReactNode;
+  page: (dragging: boolean) => ReactNode;
+  /** Null leaves the page at full size. */
+  session: ReactNode;
 }) {
-  const [fraction, setFraction] = useState(() => {
-    const saved = parseFloat(safeGetItem(SPLIT_HEIGHT_KEY) ?? "");
-    return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
-  });
-  const [dragging, setDragging] = useState(false);
+  const { storageKey, size, separator, cursor, growKey, shrinkKey } = SPLIT_SIDES[side];
+  const [fractions, setFractions] = useState(() => ({ below: loadSplit("below"), beside: loadSplit("beside") }));
+  const fraction = fractions[side];
+  // The side being dragged: a window resized across the breakpoint mid-drag ends the drag instead of resizing the other side.
+  const [dragged, setDragged] = useState<SplitSide | null>(null);
+  const dragging = dragged === side;
   const ref = useRef<HTMLDivElement>(null);
-  const latest = useRef(fraction);
 
+  /** `next` within what fits: beside a sidebar the smallest share can be too narrow for the pane's header. */
+  const fit = useCallback(
+    (next: number) => {
+      const width = side === "beside" && ref.current?.clientWidth;
+      return clampSplit(next, width ? Math.max(MIN_SPLIT, MIN_BESIDE_WIDTH / width) : MIN_SPLIT);
+    },
+    [side],
+  );
   const settle = (next: number) => {
-    latest.current = next;
-    setFraction(next);
-    safeSetItem(SPLIT_HEIGHT_KEY, String(next));
+    setFractions((f) => ({ ...f, [side]: next }));
+    safeSetItem(storageKey, String(next));
     // Terminals re-fit on resize.
     window.dispatchEvent(new Event("resize"));
   };
   const percent = Math.round(fraction * 100);
   const keySteps: Record<string, number> = {
-    ArrowUp: fraction + SPLIT_STEP,
-    ArrowDown: fraction - SPLIT_STEP,
+    [growKey]: fraction + SPLIT_STEP,
+    [shrinkKey]: fraction - SPLIT_STEP,
     Home: MIN_SPLIT,
     End: MAX_SPLIT,
   };
 
   useEffect(() => {
     if (!dragging) return;
+    let latest: number | null = null;
     const onMove = (e: MouseEvent) => {
       const rect = ref.current?.getBoundingClientRect();
-      if (!rect?.height) return;
-      latest.current = clampSplit((rect.bottom - e.clientY) / rect.height);
-      setFraction(latest.current);
+      if (!rect?.[size]) return;
+      const next = fit(
+        size === "width" ? (rect.right - e.clientX) / rect.width : (rect.bottom - e.clientY) / rect.height,
+      );
+      latest = next;
+      setFractions((f) => ({ ...f, [side]: next }));
     };
     const onUp = () => {
-      setDragging(false);
-      safeSetItem(SPLIT_HEIGHT_KEY, String(latest.current));
+      setDragged(null);
       window.dispatchEvent(new Event("resize"));
     };
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
-    document.body.style.cursor = "row-resize";
+    document.body.style.cursor = cursor;
     document.body.style.userSelect = "none";
     return () => {
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      setDragged(null);
+      if (latest !== null) safeSetItem(storageKey, String(latest));
     };
-  }, [dragging]);
+  }, [dragging, side, size, storageKey, cursor, fit]);
 
   // Terminals re-fit on resize.
   useEffect(() => {
     window.dispatchEvent(new Event("resize"));
-  }, [maximized]);
+  }, [maximized, side]);
 
   return (
-    <div ref={ref} className="flex-1 min-h-0 flex flex-col">
-      <div className={maximized ? "hidden" : "flex-1 min-h-0 flex flex-col"}>{top(dragging)}</div>
-      {split && (
+    <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
+      <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
+      {session && (
         <>
           <div
             hidden={maximized}
             role="separator"
-            aria-orientation="horizontal"
+            aria-orientation={separator}
             aria-label="Resize split"
             aria-valuemin={MIN_SPLIT * 100}
             aria-valuemax={MAX_SPLIT * 100}
@@ -553,22 +749,25 @@ function SplitLayout({
             data-testid="plugin-page-split-resize"
             onMouseDown={(e) => {
               e.preventDefault();
-              setDragging(true);
+              setDragged(side);
             }}
             onKeyDown={(e) => {
               const next = keySteps[e.key];
               if (next === undefined) return;
               e.preventDefault();
-              settle(clampSplit(next));
+              settle(fit(next));
             }}
-            className="h-1 shrink-0 cursor-row-resize bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500"
+            className={`${side === "below" ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize"} shrink-0 bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500`}
           />
           <div
             className="shrink-0 min-h-0 flex flex-col overflow-hidden"
-            style={{ height: maximized ? "100%" : `${percent}%` }}
+            style={{
+              [size]: maximized ? "100%" : `${percent}%`,
+              minWidth: side === "beside" ? MIN_BESIDE_WIDTH : undefined,
+            }}
             data-testid="plugin-page-split-session"
           >
-            {bottom}
+            {session}
           </div>
         </>
       )}
@@ -591,12 +790,17 @@ const PANE_BUTTON =
 
 function SessionPane({
   session,
+  side,
+  onToggleSide,
   maximized,
   onToggleMaximized,
   onOpenFull,
   onClose,
 }: {
   session: { title: string; view: ReactNode } | null;
+  side: SplitSide;
+  /** Null without room beside the page, or while the pane covers it. */
+  onToggleSide: (() => void) | null;
   maximized: boolean;
   onToggleMaximized: () => void;
   onOpenFull: () => void;
@@ -604,6 +808,15 @@ function SessionPane({
 }) {
   const MaxIcon = maximized ? Minimize2 : Maximize2;
   const maxLabel = maximized ? "Restore split" : "Maximize session";
+  const SideIcon = side === "beside" ? Rows2 : Columns2;
+  const sideLabel = side === "beside" ? "Show session below" : "Show session beside";
+  const maxButton = useRef<HTMLButtonElement>(null);
+  // A narrowed window removes the side button; focus on it moves to its neighbour, not the document body.
+  const keepFocus = useCallback((button: HTMLButtonElement) => {
+    return () => {
+      if (document.activeElement === button) maxButton.current?.focus();
+    };
+  }, []);
   return (
     <>
       <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
@@ -613,7 +826,19 @@ function SessionPane({
         >
           {session?.title}
         </span>
+        {onToggleSide && (
+          <button
+            ref={keepFocus}
+            onClick={onToggleSide}
+            className={PANE_BUTTON}
+            aria-label={sideLabel}
+            title={sideLabel}
+          >
+            <SideIcon size={14} aria-hidden="true" />
+          </button>
+        )}
         <button
+          ref={maxButton}
           onClick={onToggleMaximized}
           className={PANE_BUTTON}
           aria-label={maxLabel}

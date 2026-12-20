@@ -63,8 +63,9 @@ pub(super) struct PendingNativeAttachment {
     source_profile: String,
     view_mode: ViewMode,
     terminal_mode: TerminalMode,
-    intent: PaneIntent,
+    pub(super) intent: PaneIntent,
     preparation: crate::tui::session_feed::NativePreparation,
+    checking_recovery: bool,
 }
 
 impl HomeView {
@@ -83,10 +84,13 @@ impl HomeView {
         if let Some(pending) = self.pending_native_attachment.as_mut() {
             if pending.id == id
                 && pending.pane == pane
-                && matches!(pending.intent, PaneIntent::Preview)
+                && matches!(
+                    (&pending.intent, &intent),
+                    (PaneIntent::Preview, _) | (PaneIntent::LiveSend(_), PaneIntent::LiveSend(_))
+                )
             {
-                // Enter upgrades the same daemon preparation rather than cancelling its
-                // lease and trying to submit a second command into the row fence.
+                // Enter or the second click of a double-click continues the same daemon
+                // preparation; the row fence would refuse a second command.
                 pending.intent = intent;
                 return Ok(());
             }
@@ -218,6 +222,7 @@ impl HomeView {
             terminal_mode: self.get_terminal_mode(id),
             intent,
             preparation,
+            checking_recovery: false,
         });
         Ok(())
     }
@@ -328,12 +333,68 @@ impl HomeView {
         if matches!(result, Err(TryRecvError::Empty)) {
             return None;
         }
-        let pending = self.pending_native_attachment.take()?;
+        let mut pending = self.pending_native_attachment.take()?;
         let error = match result {
-            Ok(Ok(tmux_name)) if pending.preparation.lease.is_valid() => {
+            Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
+                if let Some(recovery) = ready.recovery.as_ref() {
+                    let current = self.session_feed.applied_session(&pending.id);
+                    if !current.is_some_and(|row| {
+                        row.lifecycle_generation == recovery.generation
+                            && row.agent_pane.state == crate::session::PanePresence::Alive
+                            && row.agent_pane.tmux_session.as_deref() == Some(&ready.tmux_name)
+                            && !matches!(row.status.as_str(), "Stopped" | "Creating" | "Deleting")
+                    }) {
+                        return self.refuse_native_attachment(
+                            pending,
+                            "The prepared agent changed before input could be delivered.",
+                        );
+                    }
+                    if !pending.checking_recovery {
+                        // Wait off the UI thread, then recheck the applied row above
+                        // before handing the result to any continuation.
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let lease = pending.preparation.lease.clone();
+                        let spawn = std::thread::Builder::new().spawn(move || {
+                            if tx.is_closed() || !lease.is_valid() {
+                                return;
+                            }
+                            let Some(recovery) = ready.recovery.as_ref() else {
+                                return;
+                            };
+                            let deadline = crate::tmux::TmuxCommandDeadline::until(
+                                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                            );
+                            let confirmed = crate::tmux::Session::from_name(&ready.tmux_name)
+                                .matches_agent_pane(&recovery.identity, &deadline)
+                                .unwrap_or(false);
+                            let result = if confirmed {
+                                Ok(ready)
+                            } else {
+                                Err(concat!(
+                                    "Could not confirm the agent is still running ",
+                                    "in the prepared pane."
+                                )
+                                .into())
+                            };
+                            let _ = tx.send(result);
+                        });
+                        if let Err(error) = spawn {
+                            return self.refuse_native_attachment(
+                                pending,
+                                &format!("Could not start the agent pane check: {error}"),
+                            );
+                        }
+                        pending.checking_recovery = true;
+                        pending.preparation.result = rx;
+                        self.pending_native_attachment = Some(pending);
+                        return None;
+                    }
+                }
                 return Some(ReadyNativeAttachment {
                     id: pending.id,
-                    tmux_name,
+                    tmux_name: ready.tmux_name,
+                    recovery: ready.recovery,
+                    input_pane: ready.input_pane,
                     lease: pending.preparation.lease,
                     intent: pending.intent,
                 });
@@ -350,6 +411,14 @@ impl HomeView {
             Ok(Err(error)) => error,
             Err(_) => "Runtime preparation interrupted".into(),
         };
+        self.refuse_native_attachment(pending, &error)
+    }
+
+    fn refuse_native_attachment(
+        &mut self,
+        pending: PendingNativeAttachment,
+        error: &str,
+    ) -> Option<ReadyNativeAttachment> {
         pending.preparation.lease.cancel_continuation();
         let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
@@ -357,11 +426,11 @@ impl HomeView {
             PaneIntent::LiveSend(_) => "Live send failed",
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
-                self.refuse_send(&pending.id, target, &title, &message, &error);
+                self.refuse_send(&pending.id, target, &title, &message, error);
                 return None;
             }
         };
-        self.info_dialog = Some(InfoDialog::sized_to_fit(title, &error));
+        self.info_dialog = Some(InfoDialog::sized_to_fit(title, error));
         None
     }
 
@@ -422,6 +491,7 @@ impl HomeView {
                     pane: NativePane::Agent,
                     intent: PaneIntent::Attach,
                     preparation,
+                    checking_recovery: false,
                 });
                 self.restart_in_flight.insert(id.into());
             }

@@ -4,6 +4,7 @@
 
 ## Where to look
 
+- `src/core.rs`: modules of the `aoe-core` crate; `server`, `tui` and `cli` stay in the root crate.
 - `src/process/`: OS process handling plus reusable worker supervision.
 - `src/events/`: durable topic event log used by ACP and plugins.
 - `src/migrations/`: versioned migrations for persisted data.
@@ -30,12 +31,14 @@ installed app's namespace and port 8080. `AOE_TMUX_SOCKET` overrides the socket.
 For web commands and tests, read `web/AGENTS.md`.
 
 Stay on one feature set per worktree. Each distinct combination of features is a
-separate build hash, so cargo keeps a full extra copy of the crate in `target/`
+separate build hash, so cargo keeps a full extra copy of the root crate in `target/`
 for every one you run: plain `cargo nextest run` and `cargo nextest run --features web` cost
 roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
-iteration.
+iteration. To test only core, use the plain command with a test filter, not
+`-p aoe-core`: that resolves other features, links system libraries and compiles
+core again.
 
 Run cargo in the foreground. Do not detach it with `&`, `nohup`, or
 `sh -c '...' &`: if that cargo is killed, its `rustc` children keep running
@@ -88,9 +91,37 @@ that need checking as unit tests.
 Tmux sockets isolate servers, not user configuration. Fixtures targeting `^.0`
 must use managed session creation or reuse `append_pane_base_index_args` from
 `src/tmux/utils.rs`.
-Use table cases inside one test when setup is shared. Do not test constants,
-derived implementations, trivial getters, or rendering without an asserted
-behavior.
+
+### When a test is worth having
+
+Write one for:
+
+- a feature's main path: one user story, at the cheapest level that shows it;
+- a refusal or limit that protects auth, sandbox isolation, stored data,
+  migrations, the plugin API, or who owns a process or tmux session;
+- a fixed bug a later change could bring back: one test, for its cause.
+
+Do not write one for:
+
+- what the code already says: constants, defaults, getters, derived
+  implementations, serde round trips, a schema or registry listed again;
+- wording, colors, layout or hints, unless that is the bug being fixed;
+- another case of a covered branch, or a race nobody has seen whose worst
+  result is cosmetic or corrects itself;
+- behavior already tested at another level. Keep the lowest level that
+  reaches it;
+- what a mock does, or a reviewer's "what if" with no path to it in real use.
+
+A PR may add no tests; say why in one sentence. Keep a test to about 40 lines,
+setup included. A PR that adds more test lines than product lines, beyond one
+test for a fixed bug, says why. Extend or replace a test before adding one, use
+table cases when setup is shared, and delete in the same PR the tests a change
+makes redundant.
+
+When an existing test fails, fix the code first. Change or delete the test only
+if that behavior is the purpose of the PR, and name it in the description.
+
+### Running and writing tests
 
 Do not use fixed sleeps to assume another task has progressed. Use a channel,
 barrier, or an observable predicate with a deadline. A deadline bounds failure;
@@ -103,12 +134,12 @@ When a test flakes, follow [debugging CI flakes](docs/development/debugging-ci-f
 
 Choose the cheapest test that can catch the regression. Rust unit tests and
 Vitest are preferred; browser and full-binary tests are for behavior that needs
-those environments. Test code is a major part of Rust compile time, so avoid
-duplicating cases across test functions.
+those environments. Test code is more than half of the Rust code, and every
+1,000 lines of it add about 15 MB to what compiling the library tests needs.
 
 ### E2E tests
 
-Run `cargo test --features e2e-tests --test e2e`; add `web` for dashboard
+Run `cargo test --test e2e`; add `web` for dashboard
 coverage. New e2e tests use `#[parallel]`. Reserve `#[serial]` for tests
 that mutate process-global state. The harness already isolates HOME,
 tmux sockets, and session names. Tests auto-skip unavailable external tools.
@@ -124,7 +155,7 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 - Before review, run the checks in [CONTRIBUTING.md](CONTRIBUTING.md), adding
   `--features web` to Clippy and tests when relevant.
 - For `web/` changes also run its format, lint, type, and applicable test checks
-  from `web/AGENTS.md`, including the coverage matrix requirement.
+  from `web/AGENTS.md`.
 - Push once per round of fixes, not after each small change: every push to a
   PR restarts its CI run.
 - Update the documentation a change makes materially wrong or incomplete in the
@@ -139,6 +170,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   areas.
 - When reviewing, follow the [rubric](CONTRIBUTING.md#review-rubric), and treat
   documentation a PR leaves materially stale as a finding worth raising.
+- When reviewing a visible dashboard or TUI change, request changes until the PR
+  description shows it in a screenshot or short video
+  ([rule](CONTRIBUTING.md#pull-requests)).
 - When reviewing, check open issues and epics (and ADRs/`CONTEXT.md`) for the
   architectural or design direction a change touches. Agent support is migrating
   out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
@@ -147,8 +181,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 
-Codecov gates web changes at 75% patch coverage and prevents a project drop
-beyond its threshold. Do not add tautological tests merely to move coverage.
+Codecov shows the patch coverage of web changes without failing on it, and fails
+a project drop beyond its threshold. Do not add a test only to move coverage;
+say in the PR why the lines need none.
 Codecov reports only after the number of uploads set by `notify.after_n_builds`
 in [codecov.yml](codecov.yml) lands. The change gate decides which jobs upload;
 see [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). Nothing is carried forward.

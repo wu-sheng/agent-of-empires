@@ -1,7 +1,6 @@
 import type { PluginInstallConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal } from "./PluginModal";
-import { uniqueSlots } from "./uniqueSlots";
+import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   consent: PluginInstallConsent;
@@ -63,11 +62,11 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
               <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-secondary">
-                <div>
+                <div className="whitespace-pre-wrap break-words">
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
                 {agentIntegrationDetails(agent, consent.sandbox_report_dir).map((detail, index) => (
-                  <div key={index} className="pl-4">
+                  <div key={index} className="pl-4 whitespace-pre-wrap break-words">
                     {detail}
                   </div>
                 ))}
@@ -79,7 +78,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
 
       <BuildSteps steps={consent.build_steps} testId="plugin-install-build-steps" />
 
-      {consent.ui.length > 0 && <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>}
+      <PluginUiDisclosure ui={consent.ui} />
 
       <p className="mb-3 text-meta text-text-secondary">
         Installing trusts this plugin. In particular, its declared agent commands run as your user when launched.

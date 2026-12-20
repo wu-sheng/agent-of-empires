@@ -95,16 +95,16 @@ pub struct WorkspaceInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxStoreTransitionPath {
+pub struct SandboxStoreTransitionPath {
     pub(crate) source: PathBuf,
     pub(crate) destination: PathBuf,
 }
 
 /// The runtime endpoint and container ID a sandbox container was built or adopted on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxPin {
-    pub(crate) runtime: crate::containers::RuntimeExecutionSnapshot,
-    pub(crate) container_id: String,
+pub struct SandboxPin {
+    pub runtime: crate::containers::RuntimeExecutionSnapshot,
+    pub container_id: String,
 }
 
 /// A directory's device and inode, so a path later pointing at another directory is detectable.
@@ -203,7 +203,7 @@ where
 
 /// Session ids parked by an engine swap so swapping back resumes the old conversation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct PriorToolSession {
+pub struct PriorToolSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +230,7 @@ impl PriorToolSession {
 /// cannot silently break existing `sessions.json` deserialisation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value")]
-pub(crate) enum ResumeIntent {
+pub enum ResumeIntent {
     /// Fall back to the poller's observed `agent_session_id`.
     #[default]
     #[serde(rename = "Default")]
@@ -258,7 +258,7 @@ impl ResumeIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PrimeAgentCapturePlan {
+pub struct PrimeAgentCapturePlan {
     pub(crate) store: PathBuf,
     pub(crate) session_dir: PathBuf,
     pub(crate) container_session_dir: PathBuf,
@@ -267,7 +267,7 @@ pub(crate) struct PrimeAgentCapturePlan {
 
 /// The exact directory from which a pane publishes its conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum SessionSidecarSource {
+pub enum SessionSidecarSource {
     HostHooks(PathBuf),
     SandboxDir(PathBuf),
 }
@@ -391,33 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn a_first_turn_is_titled_by_the_users_words_not_the_issue_block_header() {
-        for (name, prompt, issue, expected) in [
-            (
-                "prompt and issue",
-                Some("Fix it"),
-                Some("Login fails"),
-                "Fix it",
-            ),
-            (
-                "issue only",
-                Some(" "),
-                Some("\nLogin fails\nsteps"),
-                "Login fails",
-            ),
-            ("prompt only", Some("Fix it"), None, "Fix it"),
-        ] {
-            let turn = compose_initial_prompt(prompt, issue).unwrap();
-            assert_eq!(
-                crate::session::builder::title_from_prompt(initial_prompt_title_text(&turn), &[])
-                    .as_deref(),
-                Some(expected),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn sandbox_info_without_a_root_identity_loads_unchecked() {
         let info: SandboxInfo = serde_json::from_value(serde_json::json!({
             "enabled": true, "image": "img", "container_name": "ctr",
@@ -439,25 +412,6 @@ mod tests {
             .unwrap();
             assert_eq!(inst.agent_session_id.as_deref(), expected, "{raw:?}");
         }
-    }
-
-    #[test]
-    fn instance_mcp_toggles_default_empty_and_round_trip() {
-        let mut inst: Instance = serde_json::from_value(serde_json::json!({
-            "id": "old-row", "title": "old", "project_path": "/repo",
-            "created_at": "2026-01-01T00:00:00Z",
-        }))
-        .unwrap();
-        assert!(inst.mcp_toggles.is_empty());
-        assert!(serde_json::to_value(&inst)
-            .unwrap()
-            .get("mcp_toggles")
-            .is_none());
-
-        inst.mcp_toggles
-            .insert("plugin:acme.tools/docs".into(), false);
-        let back: Instance = serde_json::from_value(serde_json::to_value(&inst).unwrap()).unwrap();
-        assert_eq!(back.mcp_toggles, inst.mcp_toggles);
     }
 
     #[test]

@@ -16,6 +16,29 @@ pub enum AcpAgentSource {
     Plugin { plugin_id: String },
 }
 
+/// How far the host trusts an ACP agent: core's own row, a featured plugin's (reviewed through
+/// the pinned index), or any other plugin. A reserved namespace alone is not a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Provenance {
+    Builtin,
+    Featured,
+    Unverified,
+}
+
+impl Provenance {
+    /// A compiled-in plugin ships with core, so it counts as core's own.
+    pub(crate) fn of_plugin(validation: crate::plugin::registry::ValidationState) -> Self {
+        use crate::plugin::registry::ValidationState;
+        match validation {
+            ValidationState::Builtin => Self::Builtin,
+            ValidationState::Featured => Self::Featured,
+            ValidationState::Community | ValidationState::Local | ValidationState::Dev => {
+                Self::Unverified
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedAcpAgent {
     pub id: String,
@@ -24,6 +47,8 @@ pub struct ResolvedAcpAgent {
     /// The tool whose structured sessions spawn this agent; `None` for an agent no tool names.
     pub paired_tool: Option<String>,
     pub source: AcpAgentSource,
+    /// Unverified until the registry sets it from the plugin's validation.
+    pub provenance: Provenance,
     /// The adapter's launch argv (`command` plus `args`, never run through a shell), its
     /// description and env allowlist, as the spawn path reads them. For a plugin agent the
     /// proxy is not here: it is `proxy`.
@@ -32,6 +57,8 @@ pub struct ResolvedAcpAgent {
     pub env: AcpEnv,
     pub compat: Option<AcpCompat>,
     pub modes: Vec<AcpMode>,
+    /// The declared mode a plugin session starts in when it requests none.
+    pub initial_mode: Option<String>,
     pub failure_policy: ProxyFailurePolicy,
     pub adapter: Option<AcpAdapter>,
     /// The plugin proxy the runner launches ahead of `spec`.
@@ -39,6 +66,10 @@ pub struct ResolvedAcpAgent {
     /// Why an approved takeover that declares `refuse` cannot launch; the row refuses every
     /// spawn instead of falling back to the bundled adapter.
     pub unavailable: Option<String>,
+    /// The `profile` of the plugin entry that declares this agent; see
+    /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
 }
 
 impl ResolvedAcpAgent {
@@ -63,6 +94,7 @@ impl ResolvedAcpAgent {
             display_name: display_name.unwrap_or(id).into(),
             paired_tool: paired_tool.map(str::to_string),
             source: AcpAgentSource::Builtin,
+            provenance: Provenance::Builtin,
             spec: AgentSpec {
                 command: command.into(),
                 args: args.iter().map(|a| a.to_string()).collect(),
@@ -76,10 +108,12 @@ impl ResolvedAcpAgent {
             },
             compat: None,
             modes: Vec::new(),
+            initial_mode: None,
             failure_policy: ProxyFailurePolicy::Refuse,
             adapter: None,
             proxy: None,
             unavailable: None,
+            declared_profile: None,
         }
     }
 
@@ -93,6 +127,7 @@ impl ResolvedAcpAgent {
         bundled.source = AcpAgentSource::Plugin {
             plugin_id: plugin_id.to_string(),
         };
+        bundled.provenance = Provenance::Unverified;
         bundled.failure_policy = ProxyFailurePolicy::Refuse;
         bundled.unavailable = Some(format!(
             "plugin `{plugin_id}` takes over `{}` and cannot launch ({error})",
@@ -124,7 +159,7 @@ impl ResolvedAcpAgent {
             .as_ref()
             .map(|compat| DeclaredCompat::from_declared(Some(compat)))
             .transpose()?;
-        let (command, args) = adapter_argv(tool, acp.adapter.as_ref(), bundled);
+        let (command, args) = adapter_argv(tool, acp, bundled);
         let failure_policy = match acp.failure_policy {
             AcpFailurePolicy::NeutralBoot => ProxyFailurePolicy::NeutralBoot,
             AcpFailurePolicy::Refuse => ProxyFailurePolicy::Refuse,
@@ -137,6 +172,7 @@ impl ResolvedAcpAgent {
             source: AcpAgentSource::Plugin {
                 plugin_id: plugin_id.to_string(),
             },
+            provenance: Provenance::Unverified,
             spec: AgentSpec {
                 command,
                 args,
@@ -147,6 +183,7 @@ impl ResolvedAcpAgent {
             env,
             compat: acp.compat.clone(),
             modes: acp.profile.modes.clone(),
+            initial_mode: acp.profile.initial_mode.clone(),
             failure_policy,
             adapter: acp.adapter.clone(),
             proxy: Some(ProxySpec {
@@ -162,32 +199,38 @@ impl ResolvedAcpAgent {
                 adapter: adapter_compat,
             }),
             unavailable: None,
+            declared_profile: None,
         })
     }
 
-    pub(crate) fn answers_to(&self, name: &str) -> bool {
+    pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }
 }
 
 /// The adapter a proxy wraps: the declared upstream package's binary (its unscoped name, a
 /// bare command the usual lookup resolves), else the built-in adapter being taken over, else
-/// a command named like the tool.
+/// a command named like the tool. Declared `adapter_args` replace that command's arguments.
 fn adapter_argv(
     tool: &str,
-    adapter: Option<&AcpAdapter>,
+    acp: &AcpDeclaration,
     bundled: Option<&AgentSpec>,
 ) -> (String, Vec<String>) {
-    if let Some(adapter) = adapter {
-        let package = adapter.upstream_package.trim();
-        return (
-            package.rsplit('/').next().unwrap_or(package).to_string(),
-            Vec::new(),
-        );
-    }
-    match bundled {
-        Some(spec) => (spec.command.clone(), spec.args.clone()),
-        None => (tool.to_string(), Vec::new()),
+    let (command, args) = match (&acp.adapter, bundled) {
+        (Some(adapter), _) => {
+            let package = adapter.upstream_package.trim();
+            (
+                package.rsplit('/').next().unwrap_or(package).to_string(),
+                Vec::new(),
+            )
+        }
+        (None, Some(spec)) => (spec.command.clone(), spec.args.clone()),
+        (None, None) => (tool.to_string(), Vec::new()),
+    };
+    if acp.adapter_args.is_empty() {
+        (command, args)
+    } else {
+        (command, acp.adapter_args.clone())
     }
 }
 
@@ -318,19 +361,5 @@ mod tests {
         ] {
             assert!(resolve_beneath(&root, rel).is_err(), "{rel}");
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn proxy_command_must_be_valid_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"plugin-\xff"));
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(root.join("bin/proxy"), "").unwrap();
-        let error = resolve_beneath(&root, "bin/proxy").unwrap_err();
-        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 }

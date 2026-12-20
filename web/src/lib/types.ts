@@ -1,4 +1,4 @@
-import type { RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -18,9 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;
@@ -45,10 +57,14 @@ export interface SessionResponse {
   last_accessed_at: string | null;
   /** Last transition into Idle; unlike `last_accessed_at`, viewing does not bump it. */
   idle_entered_at: string | null;
+  /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
+  last_idle_at?: string | null;
   last_error: string | null;
+  last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;
@@ -61,6 +77,12 @@ export interface SessionResponse {
   is_sandboxed: boolean;
   /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
   mcp_access?: Exclude<McpAccessChoice, "inherit">;
+  /** Sessions the user linked to this one, so its `tree` reach covers them without a shared parent. */
+  mcp_links?: string[];
+  /** What this Session asked its user for and still waits on. */
+  access_request?: AccessRequest;
+  /** What plugin tools asked this Session's user to allow, oldest first. */
+  plugin_prompts?: PluginPrompt[];
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -78,6 +100,12 @@ export interface SessionResponse {
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
   ignored_at?: string | null;
+  /** When the Session itself was hidden. */
+  hidden_at?: string | null;
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  hidden?: boolean;
+  /** The topmost hidden Group above the Session, which hides it with the Group. */
+  hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
   trashed_at?: string | null;
@@ -138,8 +166,6 @@ export interface SessionResponse {
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** @deprecated Read `agent_profile.fullscreen`. */
-  claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];
@@ -149,11 +175,21 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
+  /** The structured Session's newest five working subagents, oldest first; absent when none. */
+  subagents?: SubagentSummary[];
+  /** How many subagents are working; `subagents` lists the newest. */
+  subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses
    *  that carry it; absent on regular session fetches. */
   message?: string;
+}
+
+export interface SubagentSummary {
+  id: string;
+  title: string;
+  state: "running" | "requires_action";
 }
 
 export interface PlanSummary {
@@ -336,6 +372,11 @@ export interface Workspace {
   sessions: SessionResponse[];
 }
 
+export interface AgentUnavailable {
+  plugin_id: string;
+  install_hint: string;
+}
+
 export interface AgentInfo {
   name: string;
   /** How copy names the agent; the registry id for custom agents. */
@@ -349,6 +390,12 @@ export interface AgentInfo {
   acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
+  /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
+  held_by_remote?: boolean;
+  /** A featured plugin provides this agent and is not installed. Never selectable. */
+  unavailable?: AgentUnavailable;
+  /** The agent a new session launches when none is named, set only when it is selectable; the wizard preselects it. */
+  default?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
@@ -368,8 +415,6 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
-  /** The missing adapter is one aoe pins and can install from the dashboard. */
-  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -413,6 +458,30 @@ export interface GroupInfo {
 /** How far a Session's `aoe` tools reach; `inherit` defers to the next layer up. */
 export type McpAccessChoice = "inherit" | "tree" | "profile" | "full";
 
+/** A Session's open ask: a wider aoe tools reach, a link to a Session outside its reach, adopting one as a child, or searching for one by title. */
+export type AccessRequest = { id: number; reason: string; created_at: string } & (
+  | { kind: "escalate"; level: Exclude<McpAccessChoice, "inherit"> }
+  | { kind: "link"; peer: string }
+  | { kind: "adopt"; child: string }
+  | { kind: "find"; keywords: string[] }
+);
+
+/** A plugin tool's ask from inside one tool call. Every text field is plugin text the Daemon
+ *  sanitized; render it as plain text only. */
+export interface PluginPrompt {
+  id: number;
+  plugin_id: string;
+  plugin_name: string;
+  tool: string;
+  title: string;
+  summary?: string;
+  details?: { label: string; value: string }[];
+  verbatim?: { label: string; text: string };
+  sessions?: { label: string; session_id: string }[];
+  created_at: string;
+  expires_at: string;
+}
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
@@ -449,6 +518,32 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  /** The targets the user saw; a mismatch is refused. */
+  targets: string[];
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {
@@ -606,6 +701,7 @@ export type SettingsValidation =
   | { rule: "bool" }
   | { rule: "str" }
   | { rule: "str_list" }
+  | { rule: "string_set" }
   | { rule: "range_u64"; min: number; max?: number }
   | { rule: "range_i64"; min?: number; max?: number }
   | { rule: "one_of"; options: string[] }

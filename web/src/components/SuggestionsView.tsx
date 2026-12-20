@@ -459,6 +459,10 @@ export function SuggestionsView({
                             key={key}
                             title={item.title}
                             inlineRef={snapshot.prefs.show_source_ref ? shortRef(item.source_ref) : ""}
+                            sourceUrl={item.source_url}
+                            providerName={
+                              snapshot.providers.find((p) => p.id === item.provider_id)?.name ?? item.provider_id
+                            }
                             reason={item.reason}
                             author={item.author}
                             session={liveSession(item.started_session, sessions)}
@@ -564,7 +568,7 @@ export function SuggestionsView({
                   type="button"
                   disabled={batching || disabled}
                   onClick={() => void startChosen()}
-                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-hover disabled:opacity-50"
                 >
                   {batching ? "Starting…" : `Start ${chosen.length}`}
                 </button>

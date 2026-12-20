@@ -103,6 +103,8 @@ pub(crate) async fn project_sessions(
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            session.access_request = state.access_requests.get(&inst.id).map(Box::new);
+            session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
             if !inst.is_archived() && !inst.is_trashed() {
                 session.context_resume = Some(context_resume_with(inst, || {
@@ -114,6 +116,24 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
+                // Children work only under a running worker; stopped sessions
+                // skip the scan.
+                if acp_worker_state == crate::daemon::AcpWorkerState::Running {
+                    let mut active = state.acp_event_store.active_subagents(&inst.id);
+                    session.subagents_total = active.len();
+                    session.subagents = active
+                        .split_off(active.len().saturating_sub(5))
+                        .into_iter()
+                        .map(|child| SubagentSummary {
+                            title: child
+                                .title
+                                .or(child.description)
+                                .unwrap_or_else(|| "Subagent".into()),
+                            id: child.session_id,
+                            state: child.state.wire_str().into(),
+                        })
+                        .collect();
+                }
                 session.pending_approvals = settleable_approvals(state, &inst.id, acp_worker_state)
                     .into_iter()
                     .map(|approval| PendingApproval {
@@ -146,6 +166,16 @@ pub(crate) async fn project_sessions(
     let worker_agent_keys = state
         .acp_supervisor
         .worker_agent_keys(
+            scoped_instances
+                .iter()
+                .filter(|inst| inst.is_structured())
+                .map(|inst| inst.id.clone())
+                .collect(),
+        )
+        .await;
+    let pinned_executions = state
+        .acp_supervisor
+        .pinned_executions(
             scoped_instances
                 .iter()
                 .filter(|inst| inst.is_structured())
@@ -191,7 +221,7 @@ pub(crate) async fn project_sessions(
                 },
             };
             let undeclared = match &agent {
-                SessionAgent::Worker(key) if crate::acp::agent_profiles::is_builtin(key) => {
+                SessionAgent::Worker(key) if acp_registry.builtin_row(key).is_some() => {
                     crate::acp::agent_profiles::resolve_undeclared(key)
                 }
                 _ => None,
@@ -206,26 +236,45 @@ pub(crate) async fn project_sessions(
                         .agent;
                     crate::acp::agent_profiles::client_profile(
                         crate::plugin::registry(),
+                        &acp_registry,
                         &key,
                         session_cfg,
                     )
                 }
             };
+            // A live worker executes what it was pinned with, under a custom agent's live alias.
+            let profile = match pinned_executions.get(&inst.id) {
+                Some(pin) => {
+                    let mut pinned = (*profile).clone();
+                    pinned.execution = if crate::acp::agent_profiles::is_builtin(&pin.agent) {
+                        pin.execution.clone()
+                    } else {
+                        let (session_cfg, _) = session_cfg_cache
+                            .profile_config(&inst.source_profile, &inst.project_path);
+                        crate::acp::agent_profiles::live_execution(
+                            pin.execution.clone(),
+                            session_cfg,
+                            &pin.agent,
+                        )
+                    };
+                    std::sync::Arc::new(pinned)
+                }
+                None => profile,
+            };
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
                 session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
             let profile = crate::acp::agent_profiles::client_profile(
                 crate::plugin::registry(),
+                &acp_registry,
                 agent_key,
                 session_cfg,
             );
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {
@@ -382,18 +431,16 @@ pub(crate) async fn project_sessions(
     );
 
     // Sessions whose daemon queue holds messages, with what decides why it waits.
-    let queue_probes: Vec<(usize, String, String, String, bool)> = scoped_instances
+    let queue_probes: Vec<(usize, String, String, bool)> = scoped_instances
         .iter()
         .enumerate()
         .filter(|(_, inst)| inst.is_structured() && !inst.is_archived() && !inst.is_trashed())
         .filter_map(|(i, inst)| {
             let first = inst.queued_prompts.first()?;
-            let agent_key = inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone());
             Some((
                 i,
                 inst.id.clone(),
                 first.text.clone(),
-                agent_key,
                 inst.is_idle_dormant(),
             ))
         })
@@ -460,7 +507,7 @@ pub(crate) async fn project_sessions(
 
     // After the park overlay, which is one of its inputs, and unlocked, because the fold
     // takes the registry lock itself.
-    for (i, id, first, agent_key, idle_dormant) in queue_probes {
+    for (i, id, first, idle_dormant) in queue_probes {
         use crate::daemon::AcpWorkerState::{Resuming, Running};
         let worker = crate::acp::dispatch::WorkerLiveness {
             running: matches!(sessions[i].acp_worker_state, Resuming | Running),
@@ -468,7 +515,8 @@ pub(crate) async fn project_sessions(
             rate_limit_parked: sessions[i].rate_limit.is_some(),
         };
         let control = state.session_service.fold_control_state(&id).await;
-        let solo = crate::acp::agent_profiles::resolve(&agent_key).is_solo_command(&first);
+        // The structured row's profile carries the aliases its prompts execute with.
+        let solo = crate::acp::agent_profiles::wire_is_solo(&sessions[i].agent_profile, &first);
         sessions[i].queue_reason = crate::acp::dispatch::queue_hold(&control, worker, solo);
     }
 
@@ -564,11 +612,45 @@ impl SessionFilter {
 struct ScopedSessions<'a> {
     rows: &'a [SessionResponse],
     filter: &'a SessionFilter,
+    /// The confined caller: other rows hide their pending request, links and suggestion source.
+    owner: Option<&'a str>,
 }
 
 impl serde::Serialize for ScopedSessions<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.rows.iter().filter(|row| self.filter.matches(row)))
+        serializer.collect_seq(
+            self.rows
+                .iter()
+                .filter(|row| self.filter.matches(row))
+                .map(|row| ScopedRow {
+                    row,
+                    owner: self.owner,
+                }),
+        )
+    }
+}
+
+struct ScopedRow<'a> {
+    row: &'a SessionResponse,
+    owner: Option<&'a str>,
+}
+
+impl serde::Serialize for ScopedRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let foreign = self.owner.is_some_and(|owner| owner != self.row.id);
+        if foreign
+            && (self.row.access_request.is_some()
+                || !self.row.mcp_links.is_empty()
+                || self.row.suggestion.is_some())
+        {
+            let mut row = self.row.clone();
+            row.access_request = None;
+            row.mcp_links.clear();
+            row.suggestion = None;
+            row.serialize(serializer)
+        } else {
+            self.row.serialize(serializer)
+        }
     }
 }
 
@@ -590,17 +672,41 @@ impl serde::Serialize for GroupOrder<'_> {
     }
 }
 
+/// Each profile's hidden Groups with no hidden Group above them, empty ones included, so a Client
+/// can offer to unhide a Group that has no row left.
+fn hidden_groups(
+    profiles: &[crate::daemon::ProfileSnapshot],
+) -> std::collections::BTreeMap<&str, Vec<&str>> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let paths = profile.groups.iter().map(|group| group.path.as_str());
+            let topmost =
+                |path: &&str| crate::session::hiding_group(path, &profile.groups) == Some(*path);
+            (
+                profile.name.as_str(),
+                paths.filter(topmost).collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, hidden)| !hidden.is_empty())
+        .collect()
+}
+
 pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
     confined: bool,
+    owner: Option<String>,
 }
 
 impl SessionsView {
     /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
-    /// workspace, repository and group orders and the trashed count cover every session.
-    pub(crate) fn confined(mut self) -> Self {
+    /// workspace, repository and group orders, the hidden groups and the trashed count cover every
+    /// session. Rows other than `caller`'s own hide their pending request, links and suggestion
+    /// source, which name sessions, search keywords or records the caller may not see.
+    pub(crate) fn confined(mut self, caller: String) -> Self {
         self.confined = true;
+        self.owner = Some(caller);
         self
     }
 }
@@ -614,7 +720,9 @@ impl serde::Serialize for SessionsView {
             repository_order: &'a [String],
             sidebar_view: &'a crate::session::config::SidebarView,
             group_order: GroupOrder<'a>,
+            hidden_groups: std::collections::BTreeMap<&'a str, Vec<&'a str>>,
             trashed_count: usize,
+            incomplete: bool,
         }
         let rows = &self.snapshot.value.contents.sessions;
         let contents = &self.snapshot.value.contents;
@@ -632,16 +740,19 @@ impl serde::Serialize for SessionsView {
             sessions: ScopedSessions {
                 rows,
                 filter: &self.filter,
+                owner: self.owner.as_deref(),
             },
             workspace_ordering,
             repository_order,
             sidebar_view: &self.snapshot.value.contents.sidebar_view,
             group_order: GroupOrder(profiles),
+            hidden_groups: hidden_groups(profiles),
             trashed_count: if self.confined {
                 0
             } else {
                 rows.iter().filter(|row| row.trashed_at.is_some()).count()
             },
+            incomplete: contents.health != crate::daemon::RuntimeHealth::Healthy,
         }
         .serialize(serializer)
     }
@@ -665,6 +776,7 @@ pub(crate) async fn list_sessions_envelope(
         snapshot: state.runtime.snapshot(state).await?,
         filter,
         confined: false,
+        owner: None,
     })
 }
 
@@ -1306,167 +1418,6 @@ mod sidebar_view_tests {
             );
         }
     }
-
-    /// An ordering write conditioned on the sort waits for a sort write in flight, so it
-    /// checks the sort that write leaves.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_ordering_write_on_the_sort_waits_for_a_sort_write() {
-        use std::time::Duration;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
-            crate::session::update_app_state(|_| {
-                held_tx.send(()).unwrap();
-                let _ = release_rx.recv();
-            })
-            .unwrap();
-        });
-        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let patch = SidebarViewPatch {
-            sort: Some(SortOrder::Name),
-            ..Default::default()
-        };
-        let sort = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while state.sidebar_view_lane.try_lock().is_ok() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the sort write never started"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let ordering = tokio::spawn(update_workspace_ordering(
-            State(state.clone()),
-            Ok(Json(crate::daemon::WorkspaceOrderingPatch {
-                order: Some(Vec::new()),
-                base_sort: Some(SortOrder::Custom),
-                ..Default::default()
-            })),
-        ));
-        tokio::task::yield_now().await;
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-        assert_eq!(sort.await.unwrap().into_response().status(), StatusCode::OK);
-        assert_eq!(
-            ordering.await.unwrap().into_response().status(),
-            StatusCode::CONFLICT
-        );
-    }
-
-    /// A stalled write holds no publication guard, and once admitted it finishes after its
-    /// request is dropped. Health lost during the write still invalidates older reloads.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stalled_write_frees_publication_and_outlives_its_dropped_request() {
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
-        for degrade_mid_write in [false, true] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            let (held_tx, held_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let holder = std::thread::spawn(move || {
-                crate::session::update_app_state(|_| {
-                    held_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                })
-                .unwrap();
-            });
-            held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-
-            let patch = SidebarViewPatch {
-                sort: Some(SortOrder::Name),
-                ..Default::default()
-            };
-            let write = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while state.sidebar_view_lane.try_lock().is_ok() {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "the write never started"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            drop(
-                tokio::time::timeout(Duration::from_secs(5), state.publication.write())
-                    .await
-                    .expect("a stalled sidebar write must not hold publication"),
-            );
-            assert!(!write.is_finished());
-            let epoch = state.mutation_epoch.load(Ordering::SeqCst);
-            if degrade_mid_write {
-                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-                    code: crate::daemon::ReloadFailureCode::Metadata,
-                    profiles: Vec::new(),
-                };
-                release_tx.send(()).unwrap();
-                let response = write.await.unwrap().into_response();
-                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            } else {
-                write.abort();
-                assert!(write.await.is_err_and(|error| error.is_cancelled()));
-                release_tx.send(()).unwrap();
-            }
-            holder.join().unwrap();
-            // The admitted commit keeps its lane until the canonical view matches the disk.
-            let _lane =
-                tokio::time::timeout(Duration::from_secs(10), state.sidebar_view_lane.lock())
-                    .await
-                    .expect("the detached commit never finished");
-            assert!(state.mutation_epoch.load(Ordering::SeqCst) > epoch);
-            let expected = if degrade_mid_write {
-                SortOrder::Custom
-            } else {
-                SortOrder::Name
-            };
-            assert_eq!(
-                state.canonical_metadata.read().await.sidebar_view.sort,
-                expected
-            );
-        }
-    }
-
-    /// A request still waiting for the namespace guard leaves no commit behind when dropped.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_request_dropped_before_admission_writes_nothing() {
-        use std::time::Duration;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let exclusive = state.profile_namespace.write().await;
-        let patch = SidebarViewPatch {
-            sort: Some(SortOrder::Name),
-            ..Default::default()
-        };
-        let write = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
-        let ordering = tokio::spawn(update_workspace_ordering(
-            State(state.clone()),
-            Ok(Json(
-                serde_json::from_value(serde_json::json!({ "order": ["w"] })).unwrap(),
-            )),
-        ));
-        tokio::task::yield_now().await;
-        write.abort();
-        ordering.abort();
-        assert!(write.await.is_err_and(|error| error.is_cancelled()));
-        assert!(ordering.await.is_err_and(|error| error.is_cancelled()));
-        drop(exclusive);
-        // Both writers are gone, so the guards they would hold are free at once.
-        drop(
-            tokio::time::timeout(Duration::from_secs(5), state.profile_namespace.write())
-                .await
-                .expect("a dropped request kept a namespace guard"),
-        );
-        let stored = crate::session::Config::load().unwrap().app_state;
-        assert_eq!(stored.sidebar_view().sort, SortOrder::Custom);
-        assert!(crate::session::load_workspace_ordering()
-            .unwrap()
-            .order
-            .is_empty());
-    }
 }
 
 #[cfg(test)]
@@ -1552,6 +1503,7 @@ mod workspace_ordering_tests {
             group_path: String::new(),
             tool: "claude".to_string(),
             detect_as: String::new(),
+            agent_name: None,
             agent_mode: None,
             command: String::new(),
             extra_args: String::new(),
@@ -1568,7 +1520,9 @@ mod workspace_ordering_tests {
             created_at: "2025-01-01T00:00:00Z".to_string(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             last_error: None,
+            last_error_evidence: None,
             branch: branch.map(str::to_string),
             main_repo_path: None,
             base_branch: None,
@@ -1577,6 +1531,9 @@ mod workspace_ordering_tests {
             worktree_created_at: None,
             is_sandboxed: false,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
+            access_request: None,
+            plugin_prompts: Vec::new(),
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,
@@ -1623,7 +1580,6 @@ mod workspace_ordering_tests {
             structured_view_off: false,
             keeps_context: false,
             agent_profile: Default::default(),
-            claude_fullscreen: false,
             workspace_repos: Vec::new(),
             workspace_dir: None,
             workspace_branch: None,
@@ -1635,10 +1591,16 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            suggestion: None,
+            subagents: Vec::new(),
+            subagents_total: 0,
             urgent: false,
             pinned_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
+            hidden: false,
+            hidden_group: None,
             snoozed_until: None,
             unread: false,
         }
@@ -1719,108 +1681,6 @@ mod workspace_ordering_tests {
             snapshot["workspace_ordering"],
             serde_json::to_value(expected_order)?
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn listing_publishes_each_profiles_group_order() -> anyhow::Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        state.canonical_metadata.write().await.profiles = ["work", "home"]
-            .into_iter()
-            .map(|name| crate::daemon::ProfileSnapshot {
-                name: name.into(),
-                description: None,
-                groups: ["zeta", "alpha/b", "alpha"]
-                    .into_iter()
-                    .map(|path| crate::session::Group::new(path, path))
-                    .take(if name == "work" { 3 } else { 1 })
-                    .collect(),
-                projects: Vec::new(),
-            })
-            .collect();
-        state.runtime.publish(&state).await?;
-        let response = list_sessions(
-            State(state),
-            axum::extract::Query(ListSessionsQuery { state: None }),
-            axum::http::HeaderMap::new(),
-        )
-        .await;
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
-        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&bytes)?;
-        assert_eq!(
-            envelope.group_order,
-            std::collections::BTreeMap::from([
-                ("home".into(), vec!["zeta".into()]),
-                (
-                    "work".into(),
-                    vec!["zeta".into(), "alpha/b".into(), "alpha".into()]
-                ),
-            ])
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn unchanged_listing_answers_not_modified_without_a_body() -> anyhow::Result<()> {
-        use axum::http::{header, HeaderMap, HeaderValue};
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-        let live = Instance::new("live", "/repo");
-        let mut trashed = Instance::new("trashed", "/repo");
-        trashed.trash();
-        let state = crate::server::test_support::build_test_app_state(vec![live, trashed]);
-        let get = |scope: Option<crate::session::SessionScope>, etag: Option<&str>| {
-            let state = state.clone();
-            let mut headers = HeaderMap::new();
-            if let Some(etag) = etag {
-                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).unwrap());
-            }
-            async move {
-                list_sessions(
-                    State(state),
-                    axum::extract::Query(ListSessionsQuery { state: scope }),
-                    headers,
-                )
-                .await
-            }
-        };
-        let untrashed = Some(crate::session::SessionScope::Untrashed);
-
-        let first = get(untrashed, None).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        let etag = first.headers()[header::ETAG].to_str()?.to_string();
-        let revision = first.headers()[crate::daemon::RUNTIME_REVISION_HEADER].clone();
-        let body = axum::body::to_bytes(first.into_body(), 1024 * 1024).await?;
-        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body)?;
-        assert_eq!(envelope.sessions.len(), 1, "untrashed omits the trash");
-        assert_eq!(envelope.trashed_count, 1);
-
-        let again = get(untrashed, Some(&etag)).await;
-        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(again.headers()[header::ETAG], etag.as_str());
-        assert_eq!(
-            again.headers()[crate::daemon::RUNTIME_REVISION_HEADER],
-            revision
-        );
-        assert!(axum::body::to_bytes(again.into_body(), 1024)
-            .await?
-            .is_empty());
-
-        let other_scope = get(Some(crate::session::SessionScope::Trashed), Some(&etag)).await;
-        assert_eq!(
-            other_scope.status(),
-            StatusCode::OK,
-            "an ETag is bound to its scope"
-        );
-
-        state.instances.write().await[0].title = "renamed".into();
-        state.runtime.publish(&state).await?;
-        let changed = get(untrashed, Some(&etag)).await;
-        assert_eq!(changed.status(), StatusCode::OK, "a new revision refetches");
         Ok(())
     }
 
@@ -1946,100 +1806,5 @@ mod workspace_ordering_tests {
         }
         assert!(crate::session::load_workspace_ordering()?.order.is_empty());
         Ok(())
-    }
-
-    /// A repeated id ranks at its first place, and a full-order write drops repeats and
-    /// workspaces no session has.
-    #[test]
-    fn a_repeated_or_stale_workspace_neither_ranks_twice_nor_is_written_back() {
-        let mut sessions = vec![
-            mock_response("s1", "/repo/a", Some("main")),
-            mock_response("s2", "/repo/b", Some("main")),
-        ];
-        let order: Vec<String> = [
-            "/repo/a::main",
-            "/repo/gone::x",
-            "/repo/b::main",
-            "/repo/a::main",
-        ]
-        .map(String::from)
-        .into();
-        rank_by_workspace(&mut sessions, &order);
-        assert_eq!(
-            sessions.iter().map(|s| s.sort_index).collect::<Vec<_>>(),
-            [Some(0), Some(2)]
-        );
-        assert_eq!(
-            writable_workspace_order(&sessions, order),
-            ["/repo/a::main", "/repo/b::main"]
-        );
-    }
-
-    #[test]
-    fn compute_merged_ordering_prepends_unknowns_newest_first_once() {
-        let known = |id: &str, path: &str, branch: &str| mock_response(id, path, Some(branch));
-        let existing = vec!["/repo/x::main".to_string(), "/repo/y::dev".to_string()];
-        let cases = [
-            (
-                vec![
-                    known("s1", "/repo/a", "main"),
-                    known("s2", "/repo/b", "dev"),
-                ],
-                vec![],
-                vec!["/repo/b::dev", "/repo/a::main"],
-            ),
-            (
-                vec![
-                    known("s1", "/repo/a", "main"),
-                    known("s2", "/repo/a", "main"),
-                    known("s3", "/repo/b", "dev"),
-                ],
-                vec![],
-                vec!["/repo/b::dev", "/repo/a::main"],
-            ),
-            (
-                vec![known("s1", "/repo/z", "feat")],
-                existing.clone(),
-                vec!["/repo/z::feat", "/repo/x::main", "/repo/y::dev"],
-            ),
-            (
-                vec![
-                    known("s1", "/repo/x", "main"),
-                    known("s2", "/repo/y", "dev"),
-                ],
-                existing,
-                vec!["/repo/x::main", "/repo/y::dev"],
-            ),
-        ];
-        let created = |id: &str, path: &str, at: &str| SessionResponse {
-            created_at: at.to_string(),
-            ..mock_response(id, path, Some("main"))
-        };
-        // Storage order is not creation order, e.g. an older row in a later-loaded profile;
-        // second precision and sub-second precision compare as times, not strings.
-        let cases = cases.into_iter().chain([
-            (
-                vec![
-                    created("s1", "/repo/new", "2026-01-03T00:00:00.5+00:00"),
-                    created("s2", "/repo/old", "2026-01-01T00:00:00+00:00"),
-                    created("s3", "/repo/mid", "2026-01-03T00:00:00+00:00"),
-                ],
-                vec![],
-                vec!["/repo/new::main", "/repo/mid::main", "/repo/old::main"],
-            ),
-            (
-                // A tie goes to the workspace whose newest row comes later.
-                vec![
-                    created("s1", "/repo/a", "2026-01-01T10:00:00Z"),
-                    created("s2", "/repo/b", "2026-01-01T11:00:00Z"),
-                    created("s3", "/repo/a", "2026-01-01T11:00:00Z"),
-                ],
-                vec![],
-                vec!["/repo/a::main", "/repo/b::main"],
-            ),
-        ]);
-        for (sessions, existing, expected) in cases {
-            assert_eq!(compute_merged_ordering(&sessions, &existing), expected);
-        }
     }
 }

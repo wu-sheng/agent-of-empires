@@ -62,6 +62,10 @@ pub struct WorkerRecord {
     /// The compat the adapter was launched under, which a reattach judges it by again.
     #[serde(default)]
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+    /// The execution the daemon pinned for this runner, which a reattach restores. Older
+    /// records and a daemon that died before writing it leave it unset.
+    #[serde(default)]
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -103,6 +107,7 @@ impl WorkerRecord {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            execution: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -150,6 +155,13 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "adapter": declared.clone(),
         },
         "adapter_compat": declared,
+        "execution": {
+            "clear_aliases": ["/reset"],
+            "compact_aliases": ["/compact"],
+            "clear_requires_driven_reset": true,
+            "yolo_mode_id": "bypass",
+            "legacy_mode_fallback": false,
+        },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
@@ -165,7 +177,7 @@ pub enum ResumeAuthority {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct StopIntent {
+pub struct StopIntent {
     pid: u32,
     generation: u64,
     token: String,
@@ -176,7 +188,7 @@ fn stop_path(session_id: &str) -> Result<PathBuf> {
     Ok(workers_dir()?.join(format!("{session_id}.stop")))
 }
 
-pub(crate) fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
+pub fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
     match std::fs::read(stop_path(session_id)?) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .context("reading worker stop intent")
@@ -186,7 +198,7 @@ pub(crate) fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
     }
 }
 
-pub(crate) fn stop_requested(session_id: &str) -> bool {
+pub fn stop_requested(session_id: &str) -> bool {
     match stop_intent(session_id) {
         Ok(intent) => intent.is_some(),
         Err(error) => {
@@ -203,7 +215,7 @@ fn same_runner(current: &WorkerRecord, selected: &WorkerRecord) -> bool {
         && current.started_at == selected.started_at
 }
 
-pub(crate) fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
+pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
     with_registry_lock(&selected.session_id, || {
         let current = load_strict_unlocked(&selected.session_id)?
             .context("worker disappeared before stop admission")?;
@@ -229,7 +241,7 @@ pub(crate) fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
 #[error("worker stop intent fences automatic or superseded resume")]
 pub(crate) struct StopSuperseded;
 
-pub(crate) fn admit_resume(
+pub fn admit_resume(
     session_id: &str,
     authority: ResumeAuthority,
     observed: &Option<StopIntent>,
@@ -254,7 +266,7 @@ pub(crate) fn admit_resume(
     })
 }
 
-pub(crate) fn retire_selected(selected: &WorkerRecord) -> Result<()> {
+pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {
     with_registry_lock(&selected.session_id, || {
         if let Some(current) = load_strict_unlocked(&selected.session_id)? {
             anyhow::ensure!(
@@ -299,7 +311,7 @@ pub(crate) fn register_runner(record: &WorkerRecord) -> Result<tokio::net::UnixL
     })
 }
 
-pub(crate) fn recover_worker(session_id: &str) -> Result<()> {
+pub fn recover_worker(session_id: &str) -> Result<()> {
     let path = record_path(session_id)?;
     let selected = std::fs::read(&path)?;
     let record: Option<WorkerRecord> = serde_json::from_slice(&selected).ok();
@@ -558,7 +570,7 @@ pub fn load(session_id: &str) -> Result<Option<WorkerRecord>> {
 
 /// Locked, strict read for destructive ownership decisions. Unlike [`load`],
 /// malformed or unreadable state remains an error instead of looking absent.
-pub(crate) fn load_strict(session_id: &str) -> Result<Option<WorkerRecord>> {
+pub fn load_strict(session_id: &str) -> Result<Option<WorkerRecord>> {
     with_registry_lock(session_id, || load_strict_unlocked(session_id))
 }
 fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
@@ -750,8 +762,8 @@ pub(crate) fn remove_runner_sockets(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn touch_live_socket(socket_path: &Path) {
+#[cfg(any(test, debug_assertions))]
+pub fn touch_live_socket(socket_path: &Path) {
     let rec_shaped = WorkerRecord {
         runner_version: RUNNER_VERSION,
         socket_path: socket_path.to_path_buf(),
@@ -781,7 +793,7 @@ pub fn is_build_current(rec: &WorkerRecord) -> bool {
     rec.build_version == crate::build_info::build_version()
 }
 
-pub(crate) fn worker_state_label(rec: &WorkerRecord, live: bool) -> &'static str {
+pub fn worker_state_label(rec: &WorkerRecord, live: bool) -> &'static str {
     if !live {
         "dead"
     } else if rec
@@ -866,7 +878,7 @@ fn settle_runner_sync(record: &WorkerRecord, grace: std::time::Duration) -> Resu
         .with_context(|| format!("runner termination unproven; stop the original execution externally, then run aoe acp recover {} --confirm-worker-stopped", record.session_id))
 }
 
-pub(crate) async fn settle_runner(record: &WorkerRecord, grace: std::time::Duration) -> Result<()> {
+pub async fn settle_runner(record: &WorkerRecord, grace: std::time::Duration) -> Result<()> {
     let record = record.clone();
     tokio::task::spawn_blocking(move || settle_runner_sync(&record, grace)).await?
 }
@@ -882,7 +894,7 @@ pub async fn terminate_and_wait(session_id: &str) -> anyhow::Result<()> {
 }
 
 /// Holds the cleanup claim in both the async owner and any uncancellable blocking operation.
-pub(crate) async fn terminate_record_and_wait(
+pub async fn terminate_record_and_wait(
     record: WorkerRecord,
     cleanup_guard: impl Clone + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -903,7 +915,7 @@ pub(crate) async fn terminate_record_and_wait(
     Ok(())
 }
 
-pub(crate) fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
+pub fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
     anyhow::ensure!(
         !(record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || record.prime_runtime.as_ref().is_some_and(|runtime| runtime.proof_path.is_some()),
@@ -917,7 +929,7 @@ pub(crate) fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
 }
 
 /// Retires only missing-route Prime evidence after the caller confirms external native shutdown.
-pub(crate) fn recover_untracked_prime(selected: &WorkerRecord) -> Result<()> {
+pub fn recover_untracked_prime(selected: &WorkerRecord) -> Result<()> {
     with_registry_lock(&selected.session_id, || {
         let current = load_strict_unlocked(&selected.session_id)?
             .ok_or_else(|| anyhow::anyhow!("worker record disappeared before recovery"))?;
@@ -1173,43 +1185,6 @@ mod tests {
             assert!(load(id).unwrap().is_none());
         });
     }
-    #[test]
-    #[serial]
-    fn confirmed_recovery_preserves_evidence_until_socket_disposal_succeeds() {
-        with_temp_home(|| {
-            for prime in [false, true] {
-                let id = if prime {
-                    "recover-prime-error"
-                } else {
-                    "recover-corrupt-error"
-                };
-                let path = record_path(id).unwrap();
-                let socket = socket_path_for(id).unwrap();
-                let mut record = new_record(id, i32::MAX as u32, socket.clone());
-                record.agent_key = "prime-agent".into();
-                let bytes = if prime {
-                    serde_json::to_vec(&record).unwrap()
-                } else {
-                    b"{".to_vec()
-                };
-                std::fs::write(&path, &bytes).unwrap();
-                let control = crate::process::worker::control_socket_sibling(&socket);
-                std::fs::create_dir(&control).unwrap();
-                let recover = || {
-                    if prime {
-                        recover_untracked_prime(&record)
-                    } else {
-                        recover_worker(id)
-                    }
-                };
-                assert!(recover().is_err());
-                assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                std::fs::remove_dir(control).unwrap();
-                recover().unwrap();
-                assert!(!path.exists());
-            }
-        });
-    }
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn runner_settlement_accepts_unreaped_leaders_but_still_terminates_live_group_members() {
@@ -1459,39 +1434,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn roundtrip_save_load() {
-        with_temp_home(|| {
-            let mut rec = new_record("sess-abc", 42, "/tmp/sock");
-            rec.agent_name = "claude-agent-acp".into();
-            rec.agent_key = "claude".into();
-            rec.model = Some("claude-opus-4-7".into());
-            rec.provider_env_keys = vec!["ANTHROPIC_API_KEY".into()];
-            rec.source_profile = Some("personal".into());
-            save(&rec).unwrap();
-            let loaded = load("sess-abc").unwrap().unwrap();
-            assert_eq!(loaded.session_id, "sess-abc");
-            assert_eq!(loaded.pid, 42);
-            assert_eq!(loaded.runner_version, RUNNER_VERSION);
-            assert_eq!(loaded.agent_name, "claude-agent-acp");
-            assert_eq!(loaded.agent_key, "claude");
-            assert_eq!(loaded.source_profile.as_deref(), Some("personal"));
-            assert_eq!(loaded.build_version, crate::build_info::build_version());
-            assert!(is_build_current(&loaded));
-
-            let mut stale = loaded;
-            stale.build_version = String::new();
-            assert!(
-                !is_build_current(&stale),
-                "empty (legacy) build_version must read as stale"
-            );
-
-            stale.build_version = "0.0.0+gdeadbeef".into();
-            assert!(!is_build_current(&stale));
-        });
-    }
-
-    #[test]
-    #[serial]
     fn empty_stored_acp_session_id_is_rejected_without_data_loss() {
         with_temp_home(|| {
             let mut rec = new_record("sess-empty-acp", 1, "/tmp/sess-empty-acp.sock");
@@ -1502,21 +1444,6 @@ mod tests {
             assert!(error.to_string().contains("must not be empty"));
             let loaded = load("sess-empty-acp").unwrap().unwrap();
             assert_eq!(loaded.stored_acp_session_id.as_deref(), Some("initial-acp"));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn list_filters_non_json_and_unparseable() {
-        with_temp_home(|| {
-            let dir = workers_dir().unwrap();
-            std::fs::write(dir.join("not-json.json"), b"this isn't json").unwrap();
-            std::fs::write(dir.join("ignored.txt"), b"{}").unwrap();
-            let rec = new_record("live", 1, "/tmp/sock-live");
-            save(&rec).unwrap();
-            let all = list().unwrap();
-            assert_eq!(all.len(), 1);
-            assert_eq!(all[0].session_id, "live");
         });
     }
 
@@ -1544,68 +1471,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn mark_attached_clears_detached() {
-        with_temp_home(|| {
-            let mut rec = new_record("x", 1, "/tmp/x.sock");
-            rec.detached_at = Some(100);
-            save(&rec).unwrap();
-            mark_attached("x", 1);
-            let after = load("x").unwrap().unwrap();
-            assert!(after.last_attached_at.is_some());
-            assert!(after.detached_at.is_none());
-            let mut replacement = after;
-            replacement.pid = 2;
-            replacement.detached_at = Some(200);
-            save(&replacement).unwrap();
-            mark_attached("x", 1);
-            let preserved = load("x").unwrap().unwrap();
-            assert_eq!(preserved.pid, 2);
-            assert_eq!(preserved.detached_at, Some(200));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn terminate_deletes_entry_for_dead_pid() {
-        with_temp_home(|| {
-            let rec = new_record("term-dead", 2_000_000_000, "/tmp/term-dead.sock");
-            save(&rec).unwrap();
-            assert!(record_path("term-dead").unwrap().exists());
-            terminate("term-dead").unwrap();
-            assert!(!record_path("term-dead").unwrap().exists());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn terminate_missing_entry_is_noop() {
-        with_temp_home(|| {
-            terminate("does-not-exist").unwrap();
-            assert!(!record_path("does-not-exist").unwrap().exists());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn pid_source_for_prefers_record_pid_when_load_ok_some() {
-        with_temp_home(|| {
-            let rec = new_record("sess-ok-some", 4242, "/tmp/unused");
-            save(&rec).unwrap();
-            assert_eq!(pid_source_for("sess-ok-some"), Some(4242));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn pid_source_for_returns_none_when_load_ok_none() {
-        with_temp_home(|| {
-            assert_eq!(pid_source_for("sess-missing"), None);
-        });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
     fn pid_source_for_falls_back_to_control_socket_on_load_err() {
         with_temp_home(|| {
             let session_id = "sess-load-err";
@@ -1624,47 +1489,6 @@ mod tests {
             let control_socket = crate::process::worker::control_socket_sibling(&raw_socket);
             let _listener = std::os::unix::net::UnixListener::bind(&control_socket).unwrap();
             assert_eq!(pid_source_for(session_id), Some(std::process::id()));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn delete_removes_json_and_socket() {
-        with_temp_home(|| {
-            let dir = workers_dir().unwrap();
-            let socket = dir.join("sess.sock");
-            touch_live_socket(&socket);
-            let rec = new_record("sess", 1, socket.clone());
-            save(&rec).unwrap();
-            let control = crate::process::worker::control_socket_sibling(&socket);
-            assert!(record_path("sess").unwrap().exists());
-            assert!(control.exists(), "fixture created the live socket");
-            delete("sess").unwrap();
-            assert!(!record_path("sess").unwrap().exists());
-            assert!(!control.exists(), "delete sweeps the control socket too");
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn delete_sweeps_empty_log_but_keeps_nonempty() {
-        with_temp_home(|| {
-            let empty_log = log_path_for("empty").unwrap();
-            std::fs::create_dir_all(empty_log.parent().unwrap()).unwrap();
-            std::fs::write(&empty_log, b"").unwrap();
-            delete("empty").unwrap();
-            assert!(
-                !empty_log.exists(),
-                "0-byte worker log should be swept on delete"
-            );
-
-            let kept_log = log_path_for("kept").unwrap();
-            std::fs::write(&kept_log, b"agent stderr line\n").unwrap();
-            delete("kept").unwrap();
-            assert!(
-                kept_log.exists(),
-                "non-empty worker log should survive delete for post-mortem"
-            );
         });
     }
 
@@ -1718,28 +1542,6 @@ mod tests {
                 assert!(!record_path(&session_id).unwrap().exists());
             }
         });
-    }
-
-    #[test]
-    fn worker_state_ladder() {
-        let mut rec = new_record("s", 1, "/tmp/s.sock");
-        assert_eq!(worker_state_label(&rec, false), "dead");
-        assert_eq!(worker_state_label(&rec, true), "attached");
-        rec.detached_at = Some(100);
-        rec.last_attached_at = Some(50);
-        assert_eq!(worker_state_label(&rec, true), "detached");
-        rec.last_attached_at = Some(150);
-        assert_eq!(worker_state_label(&rec, true), "attached");
-        rec.last_attached_at = None;
-        assert_eq!(worker_state_label(&rec, true), "detached");
-    }
-
-    #[test]
-    fn path_builders_propagate_validation_error() {
-        assert!(record_path("../escape").is_err());
-        assert!(socket_path_for("foo/bar").is_err());
-        assert!(log_path_for("").is_err());
-        assert!(restart_marker_path(".hidden").is_err());
     }
 
     #[test]

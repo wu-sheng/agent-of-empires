@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { SNOOZE_MAX_MINUTES, SNOOZE_PRESETS } from "./format";
 import { SidebarModal } from "./SidebarModal";
 import { isImeComposing } from "../../lib/ime";
@@ -14,7 +14,7 @@ type SnoozeUnit = keyof typeof UNITS;
 const FIELD =
   "rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none";
 const SUBMIT =
-  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-primary hover:bg-brand-500 cursor-pointer transition-colors";
+  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-on-brand hover:bg-brand-hover cursor-pointer transition-colors";
 
 function customMinutes(value: string, unit: SnoozeUnit): number | string {
   const n = Number.parseInt(value, 10);
@@ -40,10 +40,12 @@ function untilMinutes(value: string): number | string {
 /** Snooze picker: TUI presets, a custom number plus unit, or an absolute date and time. */
 export function SnoozeModal({
   title,
+  returnFocusTo,
   onCancel,
   onPick,
 }: {
   title: string;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onCancel: () => void;
   onPick: (minutes: number) => void;
 }) {
@@ -68,6 +70,7 @@ export function SnoozeModal({
       heading="Snooze"
       title={title}
       subtitle={<div className="mt-1 text-meta text-text-secondary">How long should this session sit out?</div>}
+      returnFocusTo={returnFocusTo}
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">

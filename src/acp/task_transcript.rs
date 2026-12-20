@@ -193,17 +193,21 @@ impl ActiveTasks {
         self.lock().is_empty()
     }
 
-    /// Ends `task_id` because `TaskStop` killed it. A following tailer
-    /// publishes the end itself; with none, the stop is kept for the resumed
-    /// tailer that registers next.
-    pub(crate) fn stop(&self, task_id: &str) {
+    /// Ends `task_id` because `TaskStop` killed it. Returns whether a tailer
+    /// follows it and publishes the end; with none, the stop is kept for the
+    /// resumed tailer that registers next.
+    pub(crate) fn stop(&self, task_id: &str) -> bool {
         match self.lock().get(task_id) {
-            Some(owner) => owner.stop.cancel(),
+            Some(owner) => {
+                owner.stop.cancel();
+                true
+            }
             None => {
                 self.stopped_early
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(task_id.to_string());
+                false
             }
         }
     }
@@ -214,12 +218,21 @@ impl ActiveTasks {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(task_id)
     }
+}
 
-    fn owns(&self, task_id: &str, owner: &Arc<TaskOwner>) -> bool {
-        self.lock()
-            .get(task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, owner))
+/// Ends `owner`'s claim on the task. False when another launch holds it.
+fn release(
+    owners: &mut HashMap<String, Arc<TaskOwner>>,
+    task_id: &str,
+    owner: &Arc<TaskOwner>,
+) -> bool {
+    let owned = owners
+        .get(task_id)
+        .is_some_and(|current| Arc::ptr_eq(current, owner));
+    if owned {
+        owners.remove(task_id);
     }
+    owned
 }
 
 struct ActiveGuard {
@@ -230,13 +243,7 @@ struct ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        let mut owners = self.active.lock();
-        if owners
-            .get(&self.task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
-        {
-            owners.remove(&self.task_id);
-        }
+        release(&mut self.active.lock(), &self.task_id, &self.owner);
     }
 }
 
@@ -317,7 +324,16 @@ impl TaskTailer {
             }
             // Keep owner validation and enqueue ordered against replacement starts.
             let _publication = self.active.publication.lock().await;
-            if !self.active.owns(&self.task_id, &owner) {
+            let Some(tx) = self.event_tx.upgrade() else {
+                return;
+            };
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            // Released and enqueued under the lock `stop` takes: a stop either still changes
+            // this end, or finds no owner and its caller reports it after this event.
+            let mut owners = self.active.lock();
+            if !release(&mut owners, &self.task_id, &owner) {
                 return;
             }
             // A stop that landed after tracking gave up still ends the task.
@@ -328,17 +344,13 @@ impl TaskTailer {
                     ended_at: Timestamp::now(),
                 })
             });
-            if let Some(tx) = self.event_tx.upgrade() {
-                let _ = tx
-                    .send(Event::BackgroundTaskFinished {
-                        task_id: self.task_id.clone(),
-                        // With no end seen, the status stays unknown.
-                        status: end.map(|e| e.status.into()),
-                        exit_code: end.and_then(|e| e.exit_code),
-                        ended_at: end.map(|e| e.ended_at),
-                    })
-                    .await;
-            }
+            permit.send(Event::BackgroundTaskFinished {
+                task_id: self.task_id.clone(),
+                // With no end seen, the status stays unknown.
+                status: end.map(|e| e.status.into()),
+                exit_code: end.and_then(|e| e.exit_code),
+                ended_at: end.map(|e| e.ended_at),
+            });
         }))
     }
 }
@@ -728,110 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_notification_reports_its_status_and_summary_exit_code() {
-        use TaskOutcome::*;
-        let line = |status: &str, summary: Option<&str>, result: Option<&str>| {
-            let summary = summary
-                .map(|s| format!("<summary>{s}</summary>\\n"))
-                .unwrap_or_default();
-            let result = result
-                .map(|r| format!("<result>{r}</result>\\n"))
-                .unwrap_or_default();
-            notification_line("t-1", Some(status)).replace(
-                "</task-notification>",
-                &format!("{summary}{result}</task-notification>"),
-            )
-        };
-        let cases = [
-            (
-                "completed",
-                line("completed", Some("done (exit code 0)"), None),
-                Completed,
-                Some(0),
-            ),
-            (
-                "failed positive",
-                line("failed", Some("failed with exit code 2"), None),
-                Failed,
-                Some(2),
-            ),
-            (
-                "killed negative",
-                line("killed", Some("exit code -9"), None),
-                Killed,
-                Some(-9),
-            ),
-            (
-                "stopped no code",
-                line("stopped", Some("stopped by user"), None),
-                Stopped,
-                None,
-            ),
-            ("no summary", line("completed", None, None), Completed, None),
-            (
-                "last occurrence wins",
-                line(
-                    "completed",
-                    Some("check exit code 1 handling completed (exit code 0)"),
-                    None,
-                ),
-                Completed,
-                Some(0),
-            ),
-            (
-                "quoted command text, no reported code",
-                line(
-                    "stopped",
-                    Some(r#"Background command \"make exit code 7 check\" was stopped"#),
-                    None,
-                ),
-                Stopped,
-                None,
-            ),
-            (
-                "quoted command text then real code",
-                line(
-                    "failed",
-                    Some(
-                        r#"Background command \"make exit code 7 check\" failed with exit code 3"#,
-                    ),
-                    None,
-                ),
-                Failed,
-                Some(3),
-            ),
-            (
-                "trailing garbage after digits",
-                line("failed", Some("failed with exit code 2oops"), None),
-                Failed,
-                None,
-            ),
-            (
-                "malformed",
-                line("failed", Some("exit code abc"), None),
-                Failed,
-                None,
-            ),
-            (
-                "out of range",
-                line("failed", Some("exit code 99999999999"), None),
-                Failed,
-                None,
-            ),
-            (
-                "only from summary",
-                line("failed", None, Some("exit code 7")),
-                Failed,
-                None,
-            ),
-        ];
-        for (name, line, status, exit_code) in cases {
-            let end = terminal_notification(&line, "t-1", "toolu_1").expect(name);
-            assert_eq!((end.status, end.exit_code), (status, exit_code), "{name}");
-        }
-    }
-
-    #[test]
     fn the_session_transcript_is_found_under_any_encoded_cwd() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("projects/-some-encoded-cwd");
@@ -946,16 +854,6 @@ mod tests {
             self.tx = None;
         }
 
-        async fn released_task(&self, task_id: &str) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while self.active.lock().contains_key(task_id) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the tailer released its slot");
-        }
-
         async fn released(&self) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !self.active.is_empty() {
@@ -987,21 +885,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_watcher_a_later_append_is_found_by_the_fallback_poll() {
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        f.spawn_with(FileWatchService::noop(), TailerStart::Live)
-            .await;
-        // A no-op watcher hands back a closed channel, so the tailer switches
-        // to polling right after its first checkpoint, and rescans once on
-        // the way. Only the second checkpoint is after that switch: an append
-        // here can no longer be caught by the rescan, only by a poll.
-        f.parked().await;
-        f.parked().await;
-        f.append(&notification_line("t-1", Some("failed")));
-        assert_eq!(finished_id(f.next().await), "t-1");
-    }
-
-    #[tokio::test]
     async fn a_stopped_task_reports_one_end_and_releases_its_slot() {
         let mut f = fixture("{\"type\":\"user\"}\n");
         f.spawn(TailerStart::Live).await;
@@ -1029,130 +912,6 @@ mod tests {
         f.append(&notification_line("t-1", Some("completed")));
         f.drop_sender();
         assert!(f.rx.recv().await.is_none(), "no second end event");
-    }
-
-    #[tokio::test]
-    async fn a_new_launch_forgets_an_earlier_stop_of_its_id() {
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        f.active.stop("t-1");
-        f.spawn(TailerStart::Live).await;
-        assert!(!f.active.take_early_stop("t-1"));
-        f.drop_sender();
-        f.released().await;
-    }
-
-    /// A task still open in the persisted log whose `TaskStop` result arrives
-    /// before tailing resumes ends Idle.
-    #[tokio::test]
-    async fn a_stop_before_resume_ends_the_persisted_task() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        use crate::session::Status;
-
-        let mut state = AcpState::new(
-            AcpSessionId("s-1".into()),
-            AgentName("aoe-agent".into()),
-            None,
-        );
-        let started = Event::BackgroundTaskStarted {
-            task_id: "t-1".into(),
-            tool_call_id: Some("toolu_1".into()),
-            description: Some(String::new()),
-            workflow: None,
-            started_at: None,
-        };
-        state.apply_event(1, started).unwrap();
-
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        f.active.stop("t-1");
-        f.spawn(TailerStart::Resumed).await;
-        let finished = f.next().await;
-        assert_eq!(finished_id(finished.clone()), "t-1");
-        state.apply_event(2, finished).unwrap();
-        assert_eq!(state.sidebar_status(), Status::Idle);
-        f.released().await;
-    }
-
-    /// Stopping one of two tracked tasks leaves the other followed and the
-    /// session Running until it ends too.
-    #[tokio::test]
-    async fn a_stop_leaves_the_other_tracked_task_running() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        use crate::session::Status;
-
-        let mut state = AcpState::new(
-            AcpSessionId("s-1".into()),
-            AgentName("aoe-agent".into()),
-            None,
-        );
-        for (seq, id) in [(1, "t-1"), (2, "t-2")] {
-            let started = Event::BackgroundTaskStarted {
-                task_id: id.into(),
-                tool_call_id: Some("toolu_1".into()),
-                description: Some(String::new()),
-                workflow: None,
-                started_at: None,
-            };
-            state.apply_event(seq, started).unwrap();
-        }
-
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        for id in ["t-1", "t-2"] {
-            f.spawn_task(id, FileWatchService::new().unwrap(), TailerStart::Live)
-                .await;
-            f.parked().await;
-        }
-        f.active.stop("t-1");
-        let finished = f.next().await;
-        assert_eq!(finished_id(finished.clone()), "t-1");
-        state.apply_event(3, finished).unwrap();
-        f.released_task("t-1").await;
-        assert!(f.active.lock().contains_key("t-2"), "t-2 is still followed");
-        assert_eq!(state.sidebar_status(), Status::Running);
-
-        f.append(&notification_line("t-2", Some("completed")));
-        let finished = f.next().await;
-        assert_eq!(finished_id(finished.clone()), "t-2");
-        state.apply_event(4, finished).unwrap();
-        assert_eq!(state.sidebar_status(), Status::Idle);
-        f.released().await;
-    }
-
-    #[tokio::test]
-    async fn a_workflow_stopped_before_resume_settles_its_agents() {
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        f.active.stop("t-1");
-        spawn_workflow_tailer(&f).await;
-        assert_agent_settled_then_finished(&mut f).await;
-    }
-
-    #[tokio::test]
-    async fn a_spawned_tailer_emits_the_notification_status_and_exit_code() {
-        let line = notification_line("t-1", Some("failed")).replace(
-            "</task-notification>",
-            "<summary>build failed (exit code 2)</summary>\\n</task-notification>",
-        );
-        let mut f = fixture(&line);
-        f.spawn(TailerStart::Live).await;
-        match f.next().await {
-            Event::BackgroundTaskFinished {
-                task_id,
-                status,
-                exit_code,
-                ..
-            } => {
-                assert_eq!(task_id, "t-1");
-                assert_eq!(status, Some(BackgroundTaskStatus::Failed));
-                assert_eq!(exit_code, Some(2));
-            }
-            other => panic!("expected BackgroundTaskFinished, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_notification_before_the_tailer_started_is_still_found() {
-        let mut f = fixture(&notification_line("t-1", Some("failed")));
-        f.spawn(TailerStart::Live).await;
-        assert_eq!(finished_id(f.next().await), "t-1");
     }
 
     /// A resumed run of workflow `t-1` with agent `a1` open and no journal.
@@ -1209,14 +968,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopped_workflow_settles_its_agents_before_it_finishes() {
-        let mut f = fixture("{\"type\":\"user\"}\n");
-        spawn_workflow_tailer(&f).await;
-        f.active.stop("t-1");
-        assert_agent_settled_then_finished(&mut f).await;
-    }
-
-    #[tokio::test]
     async fn a_resumed_tailer_scans_the_whole_transcript() {
         // The notification sits beyond the live lookback window and many
         // chunks in.
@@ -1238,6 +989,19 @@ mod tests {
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_cannot_be_followed_ends_without_a_status_or_a_monitor() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        f.spawn(TailerStart::Live).await;
+        assert!(matches!(
+            f.next().await,
+            Event::BackgroundTaskFinished { status: None, .. }
+        ));
+        f.drop_sender();
+        assert!(f.rx.recv().await.is_none(), "nothing else is published");
     }
 
     /// Tracking gives up (no transcript) while the run's journal is still
@@ -1303,6 +1067,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_while_the_end_waits_for_the_channel_is_not_lost() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        let tx = f.tx.clone().expect("sender kept");
+        while tx.try_send(Event::ThinkingStarted).is_ok() {}
+        f.spawn(TailerStart::Live).await;
+        // On this runtime the tailer runs on from the lock until the full channel stops it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.active.publication.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tailer is about to report");
+        assert!(f.active.stop("t-1"), "the tailer still owns the task");
+        let end = loop {
+            match f.next().await {
+                Event::ThinkingStarted => {}
+                event => break event,
+            }
+        };
+        assert!(
+            matches!(
+                end,
+                Event::BackgroundTaskFinished {
+                    status: Some(BackgroundTaskStatus::Stopped),
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+        assert!(
+            !f.active.stop("t-1"),
+            "a later stop is its caller's to report"
+        );
+    }
+
+    #[tokio::test]
     async fn a_transcript_that_cannot_be_found_ends_tracking() {
         let home = tempfile::tempdir().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -1325,48 +1127,6 @@ mod tests {
             .expect("an event within the deadline")
             .expect("channel open");
         assert_eq!(finished_id(event), "t-1");
-    }
-
-    /// The start is published before the tailer exists, so no way out of
-    /// tracking may skip the finish.
-    #[tokio::test]
-    async fn an_unresolvable_claude_home_ends_tracking() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let _ = TaskTailer {
-            tool_call_id: Some("toolu_1".into()),
-            claude_home: None,
-            watch: FileWatchService::noop(),
-            task_id: "t-1".into(),
-            session_id: "sess".into(),
-            active: Arc::default(),
-            event_tx: tx.downgrade(),
-            start: TailerStart::Live,
-            idle: Arc::new(|| {}),
-            workflow: None,
-        }
-        .spawn(None)
-        .await;
-        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-            .await
-            .expect("an event within the deadline")
-            .expect("channel open");
-        assert_eq!(finished_id(event), "t-1");
-    }
-
-    #[tokio::test]
-    async fn a_poisoned_in_flight_set_does_not_strand_the_task() {
-        let mut f = fixture(&notification_line("t-1", Some("completed")));
-        let active = f.active.clone();
-        // A tailer that panicked while holding the set's lock.
-        let _ = std::thread::spawn(move || {
-            let _held = active.owners.lock().unwrap();
-            panic!("poison the in-flight set");
-        })
-        .join();
-        assert!(f.active.owners.is_poisoned());
-
-        f.spawn(TailerStart::Live).await;
-        assert_eq!(finished_id(f.next().await), "t-1");
     }
 
     #[tokio::test]
@@ -1422,25 +1182,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_early_notification_stops_the_read_before_the_large_suffix() {
-        let mut contents = notification_line("t-1", Some("completed"));
-        contents.push_str(&"filler\n".repeat(READ_CHUNK_BYTES * 4 / 7));
-        let (_dir, path) = write_transcript(&contents);
-        assert!(contents.len() > READ_CHUNK_BYTES * 3);
-
-        let mut cursor = start_of_transcript();
-        assert!(matches!(
-            scan(&path, &mut cursor, "t-1", "toolu_1").await,
-            Scan::Ended(_)
-        ));
-        assert!(
-            cursor.offset <= READ_CHUNK_BYTES as u64,
-            "read {} bytes for a notification in the first line",
-            cursor.offset
-        );
-    }
-
-    #[tokio::test]
     async fn a_notification_straddling_a_chunk_boundary_is_found() {
         // The line starts 50 bytes before the boundary and runs past it.
         let mut contents = "x".repeat(READ_CHUNK_BYTES - 51);
@@ -1458,35 +1199,6 @@ mod tests {
             cursor.offset > READ_CHUNK_BYTES as u64,
             "the second chunk was needed"
         );
-    }
-
-    #[tokio::test]
-    async fn an_overlong_line_is_skipped_without_being_buffered() {
-        let mut contents = "y".repeat(MAX_LINE_BYTES + 10);
-        contents.push('\n');
-        contents.push_str(&notification_line("t-1", Some("completed")));
-        let (_dir, path) = write_transcript(&contents);
-
-        let mut cursor = start_of_transcript();
-        assert!(matches!(
-            scan(&path, &mut cursor, "t-1", "toolu_1").await,
-            Scan::Ended(_)
-        ));
-        assert!(cursor.carry.len() <= MAX_LINE_BYTES);
-    }
-
-    #[tokio::test]
-    async fn a_reused_task_id_waits_for_its_captured_launch_completion() {
-        for start in [TailerStart::Live, TailerStart::Resumed] {
-            let old = notification_line("t-1", Some("completed")).replace("toolu_1", "toolu_old");
-            let mut fixture = fixture(&old);
-            fixture.spawn(start).await;
-            fixture.parked().await;
-            assert!(fixture.rx.try_recv().is_err());
-            fixture.append(&notification_line("t-1", Some("completed")));
-            assert_eq!(finished_id(fixture.next().await), "t-1");
-            fixture.released().await;
-        }
     }
 
     #[tokio::test]

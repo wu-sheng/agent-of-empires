@@ -19,7 +19,7 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::between_prompt::{
     between_prompt_stop_reason, BETWEEN_PROMPT_IDLE_CHECK_INTERVAL,
 };
-use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
+use crate::acp::acp_client::commands::{ClientCmd, ModeConfirmation, PromptInput};
 use crate::acp::acp_client::config_options::{
     config_option_failure_event, config_options_event, dispatch_set_config_option,
     dispatch_set_mode, mode_config_id, model_config_values, model_option, modes_available_event,
@@ -36,7 +36,7 @@ use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
-use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::session_identity::{ordered_session_request, SessionRequestError};
 use crate::acp::acp_client::turns::CancelOutcome;
 
 pub(super) struct Session {
@@ -153,10 +153,16 @@ impl Session {
             value,
             ConfigOptionDispatchPurpose::Generic,
             self.shared.event_tx.clone(),
+            None,
         );
     }
 
-    pub(super) fn dispatch_mode(&self, mode_id: String, while_prompting: bool) {
+    pub(super) fn dispatch_mode(
+        &self,
+        mode_id: String,
+        while_prompting: bool,
+        confirmed: Option<ModeConfirmation>,
+    ) {
         dispatch_set_mode(
             &self.connection,
             &self.acp_session_id,
@@ -164,6 +170,7 @@ impl Session {
             &self.channels,
             self.shared.event_tx.clone(),
             while_prompting,
+            confirmed,
         );
     }
 
@@ -197,8 +204,11 @@ impl Session {
                     outcome = async {
                         completion.wait_for(Option::is_some).await.expect("shared owns the completion sender").clone().unwrap()
                     } => {
+                        let parked = self.finish_adopted_turn(outcome).await;
                         shared.adopted_completion_tx.send_replace(None);
-                        if self.finish_adopted_turn(outcome).await {
+                        shared.runner_completion_pending.store(false, Ordering::Release);
+                        shared.local_prompt_settled.notify_waiters();
+                        if parked {
                             break;
                         }
                         continue;
@@ -301,18 +311,11 @@ impl Session {
                             "session/cancel (no prompt in flight) notification failed; still emitting Stopped"
                         );
                     }
-                    // The UI thinks a turn is running but none is owned here;
-                    // a spurious Stopped while idle is a reducer no-op (#2237).
-                    // The write above awaited: a turn that began meanwhile is not
-                    // the one this cancel claimed, so leave it and its flags alone.
-                    if self.shared.turns.current() == claimed {
-                        self.stand_down_idle_completion();
+                    if shared.turns.current() == claimed && self.stand_down_idle_completion() {
+                        shared
+                            .publish_terminal(claimed, "cancelled".into(), vec![])
+                            .await;
                     }
-                    // The `Stopped` carries no turn identity, so the fold still goes
-                    // idle if a newer turn began meanwhile (#6226).
-                    self.shared
-                        .publish_terminal(claimed, "cancelled".into(), vec![])
-                        .await;
                     let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 Some(ClientCmd::ForceStop) => {
@@ -323,7 +326,9 @@ impl Session {
                         debug!(target: "acp.protocol", %error, "cancel notification failed");
                     }
                 }
-                Some(ClientCmd::SetMode(mode_id)) => self.dispatch_mode(mode_id, false),
+                Some(ClientCmd::SetMode { mode_id, confirmed }) => {
+                    self.dispatch_mode(mode_id, false, confirmed)
+                }
                 Some(ClientCmd::DeleteSession {
                     acp_session_id,
                     respond_to,
@@ -346,7 +351,7 @@ impl Session {
                     deadline,
                     respond_to,
                 }) => self.reset_session(text, deadline, respond_to).await?,
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 Some(ClientCmd::FlushForTest(done)) => {
                     let _ = done.send(());
                 }
@@ -378,47 +383,63 @@ impl Session {
         }
     }
 
-    /// Ends an adopted turn with the runner's reported outcome. Returns `false`
-    /// when the turn was already superseded, ended or claimed elsewhere.
-    async fn finish_adopted_turn(
+    /// Finish the adopted turn, returning whether it must park for a rate limit.
+    pub(super) async fn finish_adopted_turn(
         &self,
         outcome: crate::acp::control_protocol::PromptOutcome,
     ) -> bool {
         let shared = &self.shared;
+        // A live notification can open the next turn only after this terminal is queued.
+        let _admission = shared.aoe.lifecycle_gate.lock().await;
         let owner = shared.turns.current();
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
-            || !shared.prompt_in_flight.swap(false, Ordering::Relaxed)
-            || !shared.terminal_claim.claim()
+            || !shared.prompt_in_flight.load(Ordering::Relaxed)
         {
+            return false;
+        }
+        let completion_reason = control_outcome_reason(&outcome);
+        let result = prompt_outcome_to_response(outcome);
+        let rate_limit = self.completion_rate_limit(&result);
+        let parked = rate_limit.is_some();
+        let prompt_failed = !parked && result.is_err();
+        let claimed = if prompt_failed {
+            shared.terminal_claim.claim_failed()
+        } else {
+            shared.terminal_claim.claim()
+        };
+        if !claimed {
             return false;
         }
         shared.between_prompt.deactivate();
         *shared.cancel_deadline.lock().unwrap() = None;
-        let result = prompt_outcome_to_response(outcome.clone());
-        let rate_limit = self.completion_rate_limit(&result);
-        let parked = rate_limit.is_some();
-        let reason = if parked {
+        let mut preceding = Vec::new();
+        let reason = if let Some(info) = rate_limit {
+            preceding.push(Event::RateLimit { info });
             "rate_limited".into()
+        } else if let Err(error) = result {
+            warn!(target: "acp.protocol", error = ?error, "adopted prompt failed; preserving runner and conversation");
+            preceding.push(crate::acp::acp_client::errors::prompt_runtime_error(
+                &error,
+                crate::session::ErrorEvidenceSource::RunnerCompletion,
+            ));
+            "prompt_failed".into()
         } else {
-            control_outcome_reason(&outcome)
+            completion_reason.into()
         };
-        let preceding = rate_limit
-            .into_iter()
-            .map(|info| Event::RateLimit { info })
-            .collect();
-        shared.publish_terminal(owner, reason, preceding).await;
+        shared.prompt_in_flight.store(false, Ordering::Release);
         shared.reset_message_dedup();
+        shared.publish_terminal(owner, reason, preceding).await;
         parked
     }
 
-    /// This path owns the turn's terminal, so the other idle-completion
-    /// paths must not add a duplicate (#2899).
-    fn stand_down_idle_completion(&self) {
-        self.shared.terminal_claim.claim();
+    /// Claim an idle terminal without overriding an already-completed turn.
+    fn stand_down_idle_completion(&self) -> bool {
+        let claimed = self.shared.terminal_claim.claim();
         self.shared
             .adopted_turn_active
             .store(false, Ordering::Relaxed);
         self.shared.between_prompt.deactivate();
+        claimed
     }
 
     /// Returns true when the turn ended on a rate limit: the connection must
@@ -498,7 +519,7 @@ impl Session {
         let label = self.shared.session_label.clone();
         let ingress = self.shared.ingress.clone();
         // No identity transition while an agent callback holds the fence.
-        let Ok(transition_guard) = tokio::time::timeout_at(deadline, ingress.fence.lock()).await
+        let Ok(transition_guard) = tokio::time::timeout_at(deadline, ingress.fence.write()).await
         else {
             let _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "reset deadline expired while agent callbacks were in flight".into(),
@@ -557,6 +578,7 @@ impl Session {
         let req =
             NewSessionRequest::new(self.agent_cwd.clone()).mcp_servers(self.mcp_servers.clone());
         let connection = self.connection.clone();
+        let owner = self.shared.turns.current();
         let generation = ingress.begin();
         drop(transition_guard);
         let result = await_reset_request(deadline, || {
@@ -566,12 +588,13 @@ impl Session {
                 generation,
                 req,
                 |resp: &NewSessionResponse| resp.session_id.clone(),
+                self.control.is_some(),
             )
         })
         .await;
         // A failed reset keeps the old session, so its buffered updates are
         // replayed onto it rather than dropped.
-        let commit_guard = ingress.fence.lock().await;
+        let commit_guard = ingress.fence.write().await;
         let retained_id = result
             .as_ref()
             .map(|resp| resp.session_id.clone())
@@ -580,12 +603,18 @@ impl Session {
         if retained_id == self.acp_session_id {
             self.shared.apply_replay(std::mem::take(&mut replay)).await;
         }
+        let uncertain = matches!(
+            &result,
+            Err(ResetRequestError::TimedOut
+                | ResetRequestError::Request(SessionRequestError::Unconfirmed(_)))
+        );
         let message = match result {
             Ok(new_session) if new_session.session_id.0 != self.acp_session_id.0 => {
                 let new_id = new_session.session_id.clone();
                 // session/new is the irreversible commit; the loop picks the
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
+                self.shared.turns.end(owner);
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -600,6 +629,7 @@ impl Session {
                     new_id = %new_id.0,
                     "conversation reset: session/new succeeded, swapped acp_session_id"
                 );
+                self.shared.terminal_claim.clear_failed_outcome();
                 self.shared.emit(Event::SessionCleared).await;
                 self.shared
                     .emit(Event::SessionContextReset {
@@ -624,6 +654,7 @@ impl Session {
                 self.shared
                     .emit(Event::Stopped {
                         reason: "session_reset".into(),
+                        initiator: None,
                     })
                     .await;
                 let _ = respond_to.send(ResetSessionOutcome::Reset {
@@ -636,23 +667,46 @@ impl Session {
                  instead of creating a fresh one; restart the \
                  structured view worker to clear context"
                 .to_string(),
-            Err(ResetRequestError::Acp(e)) => format!("session/new failed: {e}"),
+            Err(ResetRequestError::Request(error)) => {
+                let error = error.into_acp_error();
+                warn!(target: "acp.protocol", ?error, "session/new request failed");
+                format!(
+                    "session/new failed: {}",
+                    super::super::errors::public_error_message(&error)
+                )
+            }
+            Err(ResetRequestError::ExpiredBeforeRequest) => {
+                "reset deadline expired before sending session/new".to_string()
+            }
             Err(ResetRequestError::TimedOut) => {
                 "agent did not answer session/new before the reset deadline".to_string()
             }
         };
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
+        // Replaying buffered updates can start the turn this terminal closes.
+        let retained_owner = self.shared.turns.current();
+        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            self.shared.between_prompt.deactivate();
+        }
         self.shared
-            .emit(Event::PromptRuntimeError {
-                message: message.clone(),
-            })
+            .publish_terminal(
+                retained_owner,
+                "session_reset_failed".into(),
+                vec![Event::PromptRuntimeError {
+                    message: message.clone(),
+                    evidence: Some(crate::session::OperationErrorEvidence::new(
+                        crate::session::ErrorEvidenceSource::LocalPromptResult,
+                        crate::session::ErrorOperation::ContextReset,
+                    )),
+                }],
+            )
             .await;
-        self.shared
-            .emit(Event::Stopped {
-                reason: "session_reset_failed".into(),
-            })
-            .await;
-        let _ = respond_to.send(ResetSessionOutcome::Failed { message });
+        let outcome = if uncertain {
+            ResetSessionOutcome::Unknown { message }
+        } else {
+            ResetSessionOutcome::Failed { message }
+        };
+        let _ = respond_to.send(outcome);
         Ok(())
     }
 
@@ -759,7 +813,7 @@ impl Session {
                 }
                 Some(Ok(resp.config_options))
             }
-            Err(ResetRequestError::Acp(e)) => {
+            Err(ResetRequestError::Request(e)) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,
@@ -768,7 +822,7 @@ impl Session {
                 );
                 Some(Err(e.to_string()))
             }
-            Err(ResetRequestError::TimedOut) => {
+            Err(ResetRequestError::ExpiredBeforeRequest | ResetRequestError::TimedOut) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,

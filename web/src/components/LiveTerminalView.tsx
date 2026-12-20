@@ -4,6 +4,7 @@ import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
+import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
@@ -26,11 +27,13 @@ import { stripAnsi } from "../lib/ansi";
 import { usableAgentProfile } from "../lib/agentProfile";
 import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
+import { useConnectionBanner, useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage } from "../lib/api";
+import { ensureSession, ensureTerminal, isStartRefusal, pasteImage, PasteImageError } from "../lib/api";
+import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
 import type { SessionResponse } from "../lib/types";
@@ -59,6 +62,12 @@ interface Props {
   terminalIndex?: number;
 }
 
+const UPLOAD_REFUSALS: Record<PasteImageError["reason"], string> = {
+  too_large: "images over 5 MiB are refused.",
+  unsupported: "only PNG, JPEG, GIF and WebP images are accepted.",
+  failed: "the upload failed.",
+};
+
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
 export const BLOCKED_HOLD_MS = 2000;
 /** Past the fit's resize debounce: a view that reports no new grid by then claims with its last one. */
@@ -82,7 +91,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const { focusTarget, dataTerm } = base;
   // Two docks can each show a paired terminal, so paired focus intents name the one they mean.
   const focusIndex = surface === "agent" ? undefined : terminalIndex;
-  const focusSession = surface === "agent" ? undefined : session.id;
+  const focusSession = session.id;
   // Paired terminals carry their instance index as a query param so the
   // server attaches the right tmux session; the agent surface ignores it.
   const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}`;
@@ -143,6 +152,22 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     safeRemoveItem(stripCollapseKey);
     setStripCollapsed(false);
   }, [stripCollapseKey]);
+  const [blockedHold, setBlockedHold] = useState<{ text: string; allowWhileOwner: boolean } | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdNotice = useCallback((text: string, allowWhileOwner = false) => {
+    setBlockedHold({ text, allowWhileOwner });
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      setBlockedHold(null);
+    }, BLOCKED_HOLD_MS);
+  }, []);
+  useEffect(
+    () => () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    },
+    [],
+  );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
     !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
@@ -150,6 +175,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     wsPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
+    (reason) => {
+      if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
+      else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
+      else holdNotice("Not sent: terminal not connected.");
+    },
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -169,9 +199,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // iOS can drop the keyboard and keep the focus, as after an app switch.
   const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
-  // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
-  // renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown = !readOnly && coarse && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
+  // left the toolbar renders nothing, so the bar keeps the bottom edge. Always mode keeps a saved Ctrl.
+  const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal, mobileKeyBar === "always");
+  // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
+  const toolbarHasCompose = toolbarKeys.includes("compose");
+  const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
+  // A hidden toggle is never armed. Hide, OS dismiss, and blur all drop the latch when Ctrl unmounts.
+  const ctrlShown = keyRowShown && toolbarKeys.includes("ctrl");
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -227,6 +262,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [ctrlActive, setCtrlActive] = useState(false);
   const ctrlActiveRef = useRef(false);
   const clearCtrl = useCallback(() => setCtrlActive(false), []);
+  if (!ctrlShown && ctrlActive) setCtrlActive(false);
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
@@ -260,14 +296,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (claimingTimerRef.current) clearTimeout(claimingTimerRef.current);
     claimingTimerRef.current = setTimeout(() => setClaiming(false), CLAIMING_TIMEOUT_MS);
   }, [claimAfterResize, coarse]);
-  const [blockedHold, setBlockedHold] = useState<string | null>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    },
-    [],
-  );
+  const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
+  const daemonBanner = useConnectionBanner();
   const blockedReason = readOnly
     ? "Not sent: this Daemon is read-only."
     : notOwner
@@ -276,24 +306,23 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         ? "Not sent: still connecting."
         : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
-    setBlockedHold(blockedReason);
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      holdTimerRef.current = null;
-      setBlockedHold(null);
-    }, BLOCKED_HOLD_MS);
-  }, [blockedReason]);
+    if (banner === null && daemonBanner === null) holdNotice(blockedReason);
+  }, [banner, daemonBanner, blockedReason, holdNotice]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
-    blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
+    blockedHold !== null &&
+    !claiming &&
+    banner === null &&
+    daemonBanner === null &&
+    (blockedHold.allowWhileOwner || readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
+      ? blockedHold.text
+      : null;
   const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
     manualReconnect();
   }, [clearPipeNoticeDismissal, manualReconnect]);
-  // Explicit sends (toolbar, paste, compose) always report a drop; typed keys only when another window has
-  // control or the Daemon is read-only, not while the connection banner already says why.
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
@@ -309,14 +338,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       return ok;
     },
     [sendPaste, noteBlocked],
-  );
-  const sendTyped = useCallback(
-    (data: string) => {
-      const ok = sendData(data);
-      if (!ok && (notOwner || readOnly)) noteBlocked();
-      return ok;
-    },
-    [sendData, noteBlocked, notOwner, readOnly],
   );
   // While view only the terminal sends no keys, so during a hold Tab can reach Take control.
   const escapeTabToTakeControl = useCallback(() => {
@@ -381,14 +402,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      if (!submitPaste(text)) {
-        noteBlocked();
-        return false;
-      }
+      if (!submitPaste(text)) return false;
       invalidateRetainedImeContext(inputRef.current);
       return true;
     },
-    [submitPaste, noteBlocked],
+    [submitPaste],
   );
   // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
   // Only the foreground terminal may reset App's proxy.
@@ -428,8 +446,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [session.id, surface, terminalIndex]);
 
   const uploadPastedImage = useCallback(
-    (file: File, canWrite: () => boolean) =>
-      canWrite() ? pasteImage(session.id, file, canWrite) : Promise.resolve(null),
+    async (file: File, canWrite: () => boolean) => {
+      if (!canWrite()) return null;
+      try {
+        return await pasteImage(session.id, file, canWrite);
+      } catch (e) {
+        const reason = e instanceof PasteImageError ? e.reason : "failed";
+        reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
+        return null;
+      }
+    },
     [session.id],
   );
 
@@ -500,34 +526,20 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   useEffect(() => {
     const policy = policyRef.current;
     if (policy.readOnly || policy.errorHeld || startRef.current.awaitingStart) return;
-    if (lastEnsuredSessionIdRef.current === policy.sessionId) {
-      if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-      return;
-    }
+    if (lastEnsuredSessionIdRef.current === policy.sessionId) return;
     void retryEnsure();
-  }, [
-    session.id,
-    shelved,
-    readOnly,
-    errorHeld,
-    ensureAfterStart,
-    awaitingStart,
-    focusSelf,
-    focusTarget,
-    focusIndex,
-    focusSession,
-    retryEnsure,
-  ]);
+  }, [session.id, shelved, readOnly, errorHeld, ensureAfterStart, awaitingStart, retryEnsure]);
 
-  // Drain a pending focus latch once the pane is mounted.
+  // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || ensureState !== "ready") return;
+    if (readOnly || errorHeld || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, errorHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Cmd+` shortcut focuses this terminal when it is the dispatched target.
+  // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {
+    if (!active) return;
     const onFocusEvent = (e: Event) => {
       const detail = (e as CustomEvent<FocusTerminalDetail>).detail;
       if (policyRef.current.readOnly || !focusIntentMatches(detail, focusTarget, focusIndex, focusSession)) return;
@@ -538,7 +550,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     };
     window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
-  }, [focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   // Stop then Start leaves a dead pane's closed socket behind. Latch the Start edge until the 4001 close
   // arrives (either order), consume it once so a crash-looping agent cannot retrigger it, and drop it
@@ -624,15 +636,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         }`}
       />
 
-      <TerminalConnectionBanners
-        connected={live.state.connected}
-        reconnecting={live.state.reconnecting}
-        retryCount={live.state.retryCount}
-        maxRetries={live.maxRetries}
-        onRetry={reconnect}
-        paneDead={live.state.paneDead}
-        onRestart={readOnly ? undefined : retryEnsure}
-      />
+      <TerminalConnectionBanners banner={banner} onRetry={reconnect} onRestart={readOnly ? undefined : retryEnsure} />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
@@ -679,7 +683,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           setCadence={live.setCadence}
           enterReading={live.enterReading}
           returnToLive={live.returnToLive}
-          sendData={sendTyped}
+          sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           uploadPastedImage={uploadPastedImage}
           captureWriteAdmission={captureWriteAdmission}
@@ -720,7 +724,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && toolbarHasCompose ? undefined : openCompose}
           joystick={
             webSettings.showArrowJoystick ? (
               // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
@@ -734,7 +738,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {keyRowShown && (
         <MobileTerminalToolbar
-          keys={webSettings.mobileToolbarKeys}
+          keys={toolbarKeys}
           // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
           disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}

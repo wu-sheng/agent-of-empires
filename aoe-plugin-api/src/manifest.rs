@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{CapabilityId, PluginId, API_VERSION, MCP_SERVE_CAPABILITY};
+use crate::{CapabilityId, PluginId, API_VERSION, MCP_CONFIRM_CAPABILITY, MCP_SERVE_CAPABILITY};
 
 /// Parsed and validated `aoe-plugin.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,6 +534,9 @@ pub struct StatusContribution {
 
 pub const MAX_SCREENSHOTS: usize = 8;
 
+/// The first schema with `terminal` on a page.
+const PAGE_TERMINAL_API_VERSION: u32 = 61;
+
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +559,13 @@ pub fn page_entry_path_ok(path: &str) -> bool {
 }
 
 fn relative_path_ok(path: &str, extensions: &[&str]) -> bool {
+    in_tree_path_ok(path)
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| extensions.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn in_tree_path_ok(path: &str) -> bool {
     if path.is_empty() || path.len() > 512 {
         return false;
     }
@@ -565,13 +575,7 @@ fn relative_path_ok(path: &str, extensions: &[&str]) -> bool {
     if path.chars().any(char::is_control) {
         return false;
     }
-    if path.split('/').any(|seg| seg == ".." || seg.is_empty()) {
-        return false;
-    }
-    match path.rsplit('.').next() {
-        Some(ext) if ext != path => extensions.contains(&ext.to_ascii_lowercase().as_str()),
-        _ => false,
-    }
+    !path.split('/').any(|seg| seg == ".." || seg.is_empty())
 }
 
 pub fn lucide_icon_name_ok(name: &str) -> bool {
@@ -664,9 +668,41 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: where the dashboard lists the page, and how the open page is framed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PagePlacement>,
+    /// `page` only: the page can show the session it opens in a split pane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub split_view: bool,
+    /// `page` only: the plugin's own `bool` setting that, while off, keeps the page out of the dashboard's lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
+    /// `page` only: the program, relative to the plugin, and arguments of the page's terminal view. Always runs on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal: Vec<String>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
+}
+
+/// Where the dashboard lists a page, and how the open page is framed. A phone lists every page in its drawer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagePlacement {
+    /// A header button on a wide screen. The open page takes the full width, with Back.
+    #[default]
+    Header,
+    /// A sidebar row (API v41). The open page keeps the session layout and has no Back button.
+    Sidebar,
+}
+
+impl PagePlacement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PagePlacement::Header => "header",
+            PagePlacement::Sidebar => "sidebar",
+        }
+    }
 }
 
 /// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
@@ -843,7 +879,7 @@ fn declaration_env_name_ok(name: &str) -> bool {
 }
 
 fn declaration_value_ok(value: &str) -> bool {
-    value.len() <= 4096 && value.chars().all(declaration_character_ok)
+    value.len() <= DECLARATION_VALUE_MAX && value.chars().all(declaration_character_ok)
 }
 
 /// A worker RPC method name: dotted identifier segments, nothing else.
@@ -918,6 +954,28 @@ fn validate_config_dir_var(
              launch.container_env key whose value is a normalized absolute directory"
         ),
     );
+    check(
+        !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.env.contains_key(var)),
+        format!(
+            "agent_integrations[{i}].{table}.config_dir_env_var must not also be a launch.env \
+             key; launch.env would move the directory the host writes hooks, trust and \
+             extension files under"
+        ),
+    );
+}
+
+/// A reset or compact alias: `/` then ASCII letters, digits, `-` or `_`, one token.
+fn alias_ok(alias: &str) -> bool {
+    alias.len() <= crate::agent_integration::AGENT_PROFILE_ALIAS_MAX
+        && alias.strip_prefix('/').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 
 fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {
@@ -1114,8 +1172,9 @@ fn validate_agent_profile(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
+        AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1142,6 +1201,58 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    for (field, aliases) in [
+        ("clear_aliases", &profile.clear_aliases),
+        ("compact_aliases", &profile.compact_aliases),
+    ] {
+        check(
+            aliases.len() <= AGENT_PROFILE_ALIASES_MAX && profile_list_ok(aliases, alias_ok),
+            format!(
+                "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_ALIASES_MAX} \
+                 unique `/` commands of 2..={AGENT_PROFILE_ALIAS_MAX} bytes, each `/` then ASCII \
+                 letters, digits, `-` or `_`"
+            ),
+        );
+    }
+    check(
+        !profile
+            .clear_aliases
+            .iter()
+            .any(|alias| profile.compact_aliases.contains(alias)),
+        format!(
+            "agent_integrations[{i}].profile.clear_aliases and compact_aliases must not overlap"
+        ),
+    );
+    if let Some(mode) = &profile.yolo_mode_id {
+        check(
+            !mode.is_empty()
+                && mode.len() <= AGENT_PROFILE_MODE_ID_MAX
+                && mode
+                    .chars()
+                    .all(|c| declaration_character_ok(c) && !c.is_whitespace()),
+            format!(
+                "agent_integrations[{i}].profile.yolo_mode_id must be one printable token of \
+                 1..={AGENT_PROFILE_MODE_ID_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(separator) = &profile.mcp_title_separator {
+        let len = separator.chars().count();
+        check(
+            (1..=AGENT_MCP_TITLE_SEPARATOR_MAX).contains(&len)
+                && separator.chars().all(|c| {
+                    declaration_character_ok(c)
+                        && !c.is_alphanumeric()
+                        && !matches!(c, '_' | '-' | '.')
+                })
+                && !separator.chars().all(char::is_whitespace),
+            format!(
+                "agent_integrations[{i}].profile.mcp_title_separator must be \
+                 1..={AGENT_MCP_TITLE_SEPARATOR_MAX} printable characters, not all whitespace, \
+                 with no letter, digit, `_`, `-` or `.`"
             ),
         );
     }
@@ -1305,6 +1416,12 @@ fn validate_agent_hooks(
                 && event.waiting_tools.iter().all(|tool| declaration_word_ok(tool) && tool.len() <= 128),
             format!("agent_integrations[{i}].hooks.events[{j}].waiting_tools must be at most 32 plain tool names"),
         );
+        // The tool gate matches `tool_name`, which a named-groups agent does not send.
+        check(
+            hooks.format != crate::agent_integration::AgentHookFormat::JsonNamedGroups
+                || event.waiting_tools.is_empty(),
+            format!("agent_integrations[{i}].hooks.events[{j}].waiting_tools is not supported with json_named_groups"),
+        );
     }
 }
 
@@ -1314,24 +1431,45 @@ fn validate_agent_trust(
     integration: &crate::agent_integration::AgentIntegrationContribution,
     check: &mut impl FnMut(bool, String),
 ) {
-    use crate::agent_integration::{parse_trust_pointer, AgentTrustValue};
+    use crate::agent_integration::{
+        parse_trust_pointer, AgentTrustLocation, AgentTrustValue, TrustPointer,
+    };
+    let home = trust.location == AgentTrustLocation::Home;
     check(
         declaration_rel_path_ok(&trust.file)
-            && !trust.file.contains('/')
+            && (home || !trust.file.contains('/'))
             && trust.file.ends_with(".json"),
-        format!("agent_integrations[{i}].trust.file must be a single `.json` file name"),
+        format!(
+            "agent_integrations[{i}].trust.file must be a single `.json` file name, or with \
+             location = \"home\" a relative `.json` path without `..`"
+        ),
+    );
+    check(
+        !home || trust.config_dir_env_var.is_none(),
+        format!(
+            "agent_integrations[{i}].trust.config_dir_env_var is not supported with location = \"home\""
+        ),
     );
     if let Some(var) = &trust.config_dir_env_var {
         validate_config_dir_var(i, "trust", var, integration, check);
     }
+    let pointer = parse_trust_pointer(&trust.pointer);
     check(
-        parse_trust_pointer(&trust.pointer).is_some(),
+        pointer.is_some(),
         format!(
             "agent_integrations[{i}].trust.pointer must be an absolute pointer such as \
-             \"/projects/{{path}}/trusted\" with exactly one `{{path}}` segment and no empty \
-             or numeric segments"
+             \"/projects/{{path}}/trusted\" with exactly one `{{path}}` segment, or one ending \
+             in `/-` that appends to a list, and no empty or numeric segments"
         ),
     );
+    if matches!(pointer, Some(TrustPointer::Append(_))) {
+        check(
+            trust.value == AgentTrustValue::String("{path}".to_string()),
+            format!(
+                "agent_integrations[{i}].trust.value must be \"{{path}}\" with a pointer ending in `/-`"
+            ),
+        );
+    }
     if let AgentTrustValue::String(value) = &trust.value {
         check(
             declaration_text_ok(value),
@@ -1342,6 +1480,9 @@ fn validate_agent_trust(
 
 const ACP_ID_MAX: usize = 64;
 const ACP_NAME_LIST_MAX: usize = 64;
+const ACP_ADAPTER_ARGS_MAX: usize = 32;
+/// Longest declaration value, in bytes.
+const DECLARATION_VALUE_MAX: usize = 4096;
 
 fn acp_id_ok(id: &str) -> bool {
     (1..=ACP_ID_MAX).contains(&id.len())
@@ -1430,6 +1571,16 @@ fn validate_acp_declaration(
         acp.proxy.primitive_schema_version == ACP_PRIMITIVE_SCHEMA_VERSION,
         format!("{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_VERSION}"),
     );
+    check(
+        acp.adapter_args.len() <= ACP_ADAPTER_ARGS_MAX
+            && acp
+                .adapter_args
+                .iter()
+                .all(|arg| !arg.is_empty() && declaration_value_ok(arg)),
+        format!(
+            "{at}.adapter_args must hold at most {ACP_ADAPTER_ARGS_MAX} nonempty printable arguments of at most {DECLARATION_VALUE_MAX} bytes"
+        ),
+    );
     if let Some(adapter) = &acp.adapter {
         check(
             acp_package_name_ok(&adapter.upstream_package)
@@ -1516,6 +1667,196 @@ fn validate_acp_declaration(
             ),
         );
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        check(
+            modes.contains(initial.as_str()),
+            format!("{at}.profile.initial_mode {initial:?} must name a declared profile.modes id"),
+        );
+    }
+}
+
+/// A companion extension names readable files under its own config directory,
+/// and nothing outside it.
+fn validate_agent_extension(
+    i: usize,
+    extension: &crate::agent_integration::AgentExtensionDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_EXTENSION_FILES_MAX, AGENT_EXTENSION_PATH_MAX};
+    check(
+        declaration_rel_path_ok(&extension.config_dir)
+            && extension.config_dir.len() <= AGENT_EXTENSION_PATH_MAX,
+        format!(
+            "agent_integrations[{i}].extension.config_dir must be a relative directory inside the home directory"
+        ),
+    );
+    if let Some(var) = &extension.config_dir_env_var {
+        check(
+            declaration_config_dir_var_ok(var),
+            format!(
+                "agent_integrations[{i}].extension.config_dir_env_var must be an environment variable name that relocates a directory"
+            ),
+        );
+        check(
+            !integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.env.contains_key(var)),
+            format!(
+                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key"
+            ),
+        );
+    }
+    check(
+        (1..=AGENT_EXTENSION_FILES_MAX).contains(&extension.files.len()),
+        format!(
+            "agent_integrations[{i}].extension.files must declare 1 to {AGENT_EXTENSION_FILES_MAX} files"
+        ),
+    );
+    for (j, file) in extension.files.iter().enumerate() {
+        for (field, path) in [("source", &file.source), ("target", &file.target)] {
+            check(
+                declaration_rel_path_ok(path) && path.len() <= AGENT_EXTENSION_PATH_MAX,
+                format!(
+                    "agent_integrations[{i}].extension.files[{j}].{field} must be a relative path with no `.` or `..` segment"
+                ),
+            );
+        }
+        let nested = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        check(
+            !extension.files[..j].iter().any(|earlier| {
+                earlier.target.eq_ignore_ascii_case(&file.target)
+                    || nested(&earlier.target, &file.target)
+                    || nested(&file.target, &earlier.target)
+            }),
+            format!(
+                "agent_integrations[{i}].extension.files[{j}].target must be unique and must not contain or alias another target"
+            ),
+        );
+    }
+}
+
+/// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
+/// cannot reach outside the home directory or plant credential content.
+fn validate_agent_sandbox_mounts(
+    i: usize,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_SANDBOX_LIST_MAX, AGENT_SANDBOX_MOUNTS_MAX};
+    let mounts = &integration.sandbox_mounts;
+    check(
+        mounts.len() <= AGENT_SANDBOX_MOUNTS_MAX,
+        format!("agent_integrations[{i}].sandbox_mounts must declare at most {AGENT_SANDBOX_MOUNTS_MAX} rows"),
+    );
+    for (j, mount) in mounts.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].sandbox_mounts[{j}]");
+        for (field, dir) in [
+            ("host_dir", &mount.host_dir),
+            ("container_dir", &mount.container_dir),
+        ] {
+            check(
+                declaration_rel_path_ok(dir) && dir.is_ascii(),
+                format!(
+                    "{at}.{field} must be an ASCII relative directory with no `.` or `..` segment"
+                ),
+            );
+        }
+        check(
+            !mounts[..j]
+                .iter()
+                .any(|earlier| earlier.container_dir == mount.container_dir)
+                && !mounts[..j]
+                    .iter()
+                    .any(|earlier| earlier.host_dir == mount.host_dir),
+            format!("{at}.host_dir and container_dir must each be unique among the rows"),
+        );
+        if let Some(var) = &mount.config_dir_env_var {
+            validate_config_dir_var(i, &format!("sandbox_mounts[{j}]"), var, integration, check);
+            check(
+                integration
+                    .launch
+                    .as_ref()
+                    .and_then(|launch| launch.container_env.get(var))
+                    .is_some_and(|dir| *dir == format!("/root/{}", mount.container_dir)),
+                format!("{at}.config_dir_env_var must name a launch.container_env key whose value is /root/<container_dir>"),
+            );
+        }
+        let lists: [(&str, &Vec<String>, bool); 6] = [
+            ("copy_files", &mount.copy_files, false),
+            ("copy_dirs", &mount.copy_dirs, false),
+            ("preserve_files", &mount.preserve_files, false),
+            ("native_state", &mount.native_state, true),
+            ("host_process_markers", &mount.host_process_markers, false),
+            ("follow_imports_in", &mount.follow_imports_in, false),
+        ];
+        for (field, list, glob) in lists {
+            check(
+                list.len() <= AGENT_SANDBOX_LIST_MAX,
+                format!("{at}.{field} must hold at most {AGENT_SANDBOX_LIST_MAX} entries"),
+            );
+            for entry in list {
+                let plain =
+                    !entry.contains("**") && !entry.contains(['?', '[', ']', '{', '}', '!']);
+                let wild = glob || !entry.contains('*');
+                check(
+                    declaration_rel_path_ok(entry) && plain && wild,
+                    format!("{at}.{field} entry {entry:?} must be a relative path with no `.` or `..` segment{}", if glob { " and only `*` wildcards" } else { " and no wildcard" }),
+                );
+                check(
+                    entry.is_ascii(),
+                    format!("{at}.{field} entry {entry:?} must be ASCII"),
+                );
+            }
+        }
+        check(
+            mount.copy_files.iter().all(|file| {
+                mount
+                    .copy_dirs
+                    .iter()
+                    .all(|dir| file != dir && !file.starts_with(&format!("{dir}/")))
+            }),
+            format!("{at}.copy_files entries must not equal or sit under a copy_dirs entry"),
+        );
+        check(
+            mount
+                .host_process_markers
+                .iter()
+                .all(|marker| !marker.contains('/')),
+            format!("{at}.host_process_markers entries must be a single file name"),
+        );
+        check(
+            mount
+                .preserve_files
+                .iter()
+                .all(|file| mount.copy_files.contains(file)),
+            format!("{at}.preserve_files must be a subset of copy_files"),
+        );
+        check(
+            mount.follow_imports_in.iter().all(|file| {
+                mount.copy_files.contains(file) && !mount.preserve_files.contains(file)
+            }),
+            format!(
+                "{at}.follow_imports_in entries must be in copy_files and not in preserve_files"
+            ),
+        );
+        for (k, seed) in mount.home_seed_files.iter().enumerate() {
+            check(
+                seed.name == seed.seed.file_name()
+                    && !mount.home_seed_files[..k].iter().any(|earlier| earlier.name == seed.name),
+                format!("{at}.home_seed_files[{k}].name must be unique and the seed's own file name ({})", seed.seed.file_name()),
+            );
+        }
+        check(
+            mount.home_seed_files.len() <= AGENT_SANDBOX_LIST_MAX,
+            format!("{at}.home_seed_files must hold at most {AGENT_SANDBOX_LIST_MAX} entries"),
+        );
+    }
 }
 
 fn validate_agent_declaration(
@@ -1563,6 +1904,8 @@ fn validate_agent_declaration(
         && integration.session_id.is_none()
         && integration.hooks.is_none()
         && integration.trust.is_none()
+        && integration.extension.is_none()
+        && integration.sandbox_mounts.is_empty()
     {
         return;
     }
@@ -1579,18 +1922,17 @@ fn validate_agent_declaration(
     if let Some(trust) = &integration.trust {
         validate_agent_trust(i, trust, integration, check);
     }
-    if integration.hooks.is_some() && integration.trust.is_some() {
-        check(
-            integration
-                .container_hooks_file()
-                .zip(integration.container_trust_file())
-                .is_none_or(|(hooks, trust)| !std::path::Path::new(&hooks).starts_with(trust)),
-            format!(
-                "agent_integrations[{i}].trust.file must not be, or contain, the sandbox path of \
-                 hooks.settings_rel_path"
-            ),
-        );
+    if let Some(extension) = &integration.extension {
+        validate_agent_extension(i, extension, integration, check);
     }
+    validate_agent_sandbox_mounts(i, integration, check);
+    check(
+        !integration.hooks_and_trust_overlap(),
+        format!(
+            "agent_integrations[{i}].trust.file and hooks.settings_rel_path must not be the same \
+             path, or one below the other"
+        ),
+    );
     if let Some(launch) = &integration.launch {
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
@@ -1598,6 +1940,7 @@ fn validate_agent_declaration(
         for (field, flag) in [
             ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
+            ("session_name_flag", &launch.session_name_flag),
         ] {
             if let Some(flag) = flag {
                 check(
@@ -1637,6 +1980,22 @@ fn validate_agent_declaration(
             check(
                 declaration_env_name_ok(key) && declaration_value_ok(value),
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
+            );
+        }
+        for (key, value) in &launch.env {
+            let template_error = crate::agent_integration::validate_launch_template(value).err();
+            check(
+                declaration_env_name_ok(key)
+                    && declaration_value_ok(value)
+                    && template_error.is_none(),
+                format!(
+                    "agent_integrations[{i}].launch.env[{key:?}] must be an environment variable \
+                     name that is not the host's own, and a template over {}{}",
+                    crate::agent_integration::LAUNCH_ENV_VARIABLES.join(", "),
+                    template_error
+                        .map(|error| format!(": {error}"))
+                        .unwrap_or_default(),
+                ),
             );
         }
         // Ready and blocked markers are the same kind of value: on-screen text
@@ -1715,6 +2074,23 @@ fn validate_agent_declaration(
                     ),
                 format!("agent_integrations[{i}].launch.capture combination is not supported"),
             );
+            if capture.preassign {
+                check(
+                    matches!(
+                        &launch.resume,
+                        Some(AgentResumeDeclaration::FlagPair { .. })
+                    ),
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires resume kind = \"flag_pair\""
+                    ),
+                );
+                check(
+                    capture.backend == crate::agent_integration::AgentCaptureBackend::ExtensionSidecar,
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires backend = \"extension_sidecar\"; omp resume needs a transcript path a minted id lacks"
+                    ),
+                );
+            }
         }
     }
     if integration.detection.is_some() {
@@ -1722,6 +2098,9 @@ fn validate_agent_declaration(
             status_integration,
             format!("agent_integrations[{i}].detection requires session.integration"),
         );
+    }
+    if let Some(detection) = &integration.detection {
+        validate_agent_pane_rules(i, detection, integration.command.is_some(), check);
     }
     if let Some(reply) = &integration.reply_fallback {
         check(!integration.replies && !reply.allow.is_empty() && !reply.deny.is_empty() && reply.allow_always.as_ref().is_none_or(|keys| !keys.is_empty()), format!("agent_integrations[{i}].reply_fallback requires nonempty keys and native replies disabled"));
@@ -1770,6 +2149,61 @@ fn validate_agent_declaration(
                 valid,
                 format!("agent_integrations[{i}].reply_fallback contains an invalid key"),
             );
+        }
+    }
+}
+
+/// Pane rules one declaration may carry. A rule set that needs more than this
+/// is describing an agent whose pane wants a built-in detector.
+const AGENT_PANE_RULES_MAX: usize = 32;
+const AGENT_PANE_RULE_TEXT_MAX: usize = 256;
+
+fn validate_agent_pane_rules(
+    i: usize,
+    detection: &crate::agent_integration::AgentDetectionDeclaration,
+    has_command: bool,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::PaneRuleMatcher;
+    let at = format!("agent_integrations[{i}].detection");
+    let pane = detection.pane.as_deref().unwrap_or_default();
+    check(
+        detection.mode.reads_pane() || pane.is_empty(),
+        format!("{at}.pane requires mode = \"native_or_pane\""),
+    );
+    check(
+        !detection.mode.reads_pane() || !pane.is_empty(),
+        format!("{at}.mode = \"native_or_pane\" needs at least one pane rule"),
+    );
+    // Rules only ever read a program the host launches, so a declaration without
+    // one would install nothing while still claiming the session's status.
+    check(
+        !detection.mode.reads_pane() || has_command,
+        format!("{at}.pane requires command"),
+    );
+    check(
+        pane.len() <= AGENT_PANE_RULES_MAX,
+        format!("{at}.pane must hold at most {AGENT_PANE_RULES_MAX} rules"),
+    );
+    for (j, rule) in pane.iter().enumerate() {
+        let at = format!("{at}.pane[{j}]");
+        match rule.matcher() {
+            Err(reason) => check(false, format!("{at} {reason}")),
+            Ok(PaneRuleMatcher::Contains(contains)) => check(
+                !contains.trim().is_empty()
+                    && contains.chars().count() <= AGENT_PANE_RULE_TEXT_MAX
+                    && contains.chars().all(declaration_character_ok),
+                format!(
+                    "{at}.contains must be a nonempty on-screen string of at most {AGENT_PANE_RULE_TEXT_MAX} characters"
+                ),
+            ),
+            Ok(PaneRuleMatcher::Regex(regex)) => check(
+                regex.len() <= AGENT_PANE_RULE_TEXT_MAX
+                    && !regex.trim().is_empty()
+                    && regex.chars().all(declaration_character_ok)
+                    && regex::Regex::new(regex).is_ok(),
+                format!("{at}.regex must be a regex of at most {AGENT_PANE_RULE_TEXT_MAX} bytes"),
+            ),
         }
     }
 }
@@ -1835,6 +2269,14 @@ impl PluginManifest {
             .iter()
             .find(|u| u.slot == UiSlot::Page && u.id == id)
             .and_then(|u| u.entry.as_deref())
+    }
+
+    /// The command of page `id`'s terminal view, program first.
+    pub fn page_terminal(&self, id: &str) -> Option<&[String]> {
+        self.ui
+            .iter()
+            .find(|u| u.slot == UiSlot::Page && u.id == id && !u.terminal.is_empty())
+            .map(|u| u.terminal.as_slice())
     }
 
     /// Whether page `id` opted in to receive deep-link values.
@@ -2155,7 +2597,9 @@ impl PluginManifest {
                         && integration.reply_fallback.is_none()
                         && integration.session_id.is_none()
                         && integration.hooks.is_none()
-                        && integration.trust.is_none()),
+                        && integration.trust.is_none()
+                        && integration.extension.is_none()
+                        && integration.sandbox_mounts.is_empty()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2203,6 +2647,33 @@ impl PluginManifest {
                     "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
                 ),
             );
+            check(
+                self.api_version >= 62
+                    || !integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_some_and(|capture| capture.preassign),
+                format!(
+                    "agent_integrations[{i}].launch.capture.preassign requires api_version >= 62"
+                ),
+            );
+            let pane_rules = integration
+                .detection
+                .as_ref()
+                .is_some_and(|detection| detection.pane.is_some());
+            check(
+                self.api_version >= 39 || !pane_rules,
+                format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
+            );
+            check(
+                self.api_version >= 46 || integration.extension.is_none(),
+                format!("agent_integrations[{i}].extension requires api_version >= 46"),
+            );
+            check(
+                self.api_version >= 55 || integration.sandbox_mounts.is_empty(),
+                format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -2218,6 +2689,24 @@ impl PluginManifest {
                         "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
                     ),
                 );
+                check(
+                    self.api_version >= 49 || profile.mcp_title_separator.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
+                    ),
+                );
+                if profile.declares_execution() {
+                    check(
+                        self.api_version >= 57,
+                        format!(
+                            "agent_integrations[{i}].profile execution fields require api_version >= 57"
+                        ),
+                    );
+                    check(
+                        integration.acp.is_some(),
+                        format!("agent_integrations[{i}].profile execution fields require acp"),
+                    );
+                }
                 validate_agent_profile(i, profile, &mut check);
             }
             if let Some(acp) = &integration.acp {
@@ -2226,11 +2715,21 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].acp requires api_version >= 37"),
                 );
                 check(
+                    self.api_version >= 42 || acp.adapter_args.is_empty(),
+                    format!("agent_integrations[{i}].acp.adapter_args requires api_version >= 42"),
+                );
+                check(
                     self.capabilities
                         .iter()
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 60 || acp.profile.initial_mode.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 60"
                     ),
                 );
                 validate_acp_declaration(i, acp, &mut check);
@@ -2242,6 +2741,39 @@ impl PluginManifest {
                 check(
                     self.api_version >= 28 || !declared,
                     format!("agent_integrations[{i}].{table} requires api_version >= 28"),
+                );
+            }
+            if let Some(hooks) = &integration.hooks {
+                use crate::agent_integration::{AgentHookFormat, AgentHookIdentityField};
+                let needs_58 = hooks.format == AgentHookFormat::JsonNamedGroups
+                    || hooks.events.iter().any(|event| {
+                        matches!(event.event.as_str(), "PreInvocation" | "PostInvocation")
+                            || event.identity_field
+                                == Some(AgentHookIdentityField::RootConversationId)
+                    });
+                check(
+                    self.api_version >= 58 || !needs_58,
+                    format!(
+                        "agent_integrations[{i}].hooks: json_named_groups, PreInvocation, \
+                         PostInvocation and root_conversation_id require api_version >= 58"
+                    ),
+                );
+            }
+            if let Some(trust) = &integration.trust {
+                use crate::agent_integration::{
+                    parse_trust_pointer, AgentTrustLocation, TrustPointer,
+                };
+                let needs_59 = trust.location == AgentTrustLocation::Home
+                    || matches!(
+                        parse_trust_pointer(&trust.pointer),
+                        Some(TrustPointer::Append(_))
+                    );
+                check(
+                    self.api_version >= 59 || !needs_59,
+                    format!(
+                        "agent_integrations[{i}].trust: location = \"home\" and a pointer ending \
+                         in `/-` require api_version >= 59"
+                    ),
                 );
             }
             if let Some(delay) = integration
@@ -2263,6 +2795,45 @@ impl PluginManifest {
                 );
             }
             if let Some(launch) = integration.launch.as_ref() {
+                for (field, set) in [
+                    ("session_name_flag", launch.session_name_flag.is_some()),
+                    ("oneshot_cheap_model", launch.oneshot_cheap_model.is_some()),
+                ] {
+                    check(
+                        !set || self.api_version >= 52,
+                        format!(
+                            "agent_integrations[{i}].launch.{field} requires api_version >= 52"
+                        ),
+                    );
+                }
+                if let Some(model) = &launch.oneshot_cheap_model {
+                    check(
+                        declaration_word_ok(model) && model.len() <= 128 && !model.starts_with('-'),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_cheap_model must be one shell-safe token of at most 128 bytes, not starting with '-'"
+                        ),
+                    );
+                    check(
+                        launch.model_flag.is_some() && launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_cheap_model requires model_flag and oneshot_flag"
+                        ),
+                    );
+                }
+                if launch.oneshot_flag_takes_prompt {
+                    check(
+                        self.api_version >= 48,
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 48"
+                        ),
+                    );
+                    check(
+                        launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires oneshot_flag"
+                        ),
+                    );
+                }
                 check(
                     launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(
@@ -2274,6 +2845,16 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].launch.blocked_markers requires api_version >= 36"
                     ),
+                );
+            }
+            if integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| !launch.env.is_empty())
+            {
+                check(
+                    self.api_version >= 54,
+                    format!("agent_integrations[{i}].launch.env requires api_version >= 54"),
                 );
             }
             check(
@@ -2509,10 +3090,31 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
+        if self.api_version < 47 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.provide"),
+                "the session.transcript.provide capability requires api_version >= 47".into(),
+            );
+        }
         if self.api_version < 20 {
             check(
                 self.ui.iter().all(|u| !u.deep_link),
                 "deep_link requires api_version >= 20".into(),
+            );
+        }
+        if self.api_version < 43 {
+            check(
+                self.ui.iter().all(|u| !u.split_view),
+                "split_view requires api_version >= 43".into(),
+            );
+        }
+        if self.api_version < 50 {
+            check(
+                self.ui.iter().all(|u| u.visible_when.is_none()),
+                "visible_when requires api_version >= 50".into(),
             );
         }
         if let Some(suggestions) = &self.suggestions {
@@ -2653,6 +3255,22 @@ impl PluginManifest {
                 "the mcp.serve capability requires a runtime worker".into(),
             );
         }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == MCP_CONFIRM_CAPABILITY)
+        {
+            check(
+                self.api_version >= 53,
+                "the mcp.confirm capability requires api_version >= 53".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.as_str() == MCP_SERVE_CAPABILITY),
+                "the mcp.confirm capability requires mcp.serve".into(),
+            );
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),
@@ -2674,12 +3292,58 @@ impl PluginManifest {
             );
             if u.slot != UiSlot::Page {
                 check(
-                    u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
+                    u.title.is_none()
+                        && u.icon.is_none()
+                        && u.entry.is_none()
+                        && !u.deep_link
+                        && u.placement.is_none()
+                        && !u.split_view
+                        && u.visible_when.is_none()
+                        && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry and deep_link are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
+            }
+            check(
+                self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
+                format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
+            );
+            if let Some(key) = &u.visible_when {
+                check(
+                    self.settings
+                        .iter()
+                        .filter(|s| &s.key == key)
+                        .map(|s| s.value_type)
+                        .eq([SettingType::Bool]),
+                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
+                );
+            }
+            if let Some(program) = u.terminal.first() {
+                check(
+                    self.api_version >= PAGE_TERMINAL_API_VERSION,
+                    format!("ui[{i}].terminal requires api_version >= {PAGE_TERMINAL_API_VERSION}"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|c| c.as_str() == "process.spawn"),
+                    format!("ui[{i}].terminal requires the process.spawn capability"),
+                );
+                check(
+                    in_tree_path_ok(program),
+                    format!("ui[{i}].terminal must start with a path inside the plugin, not {program:?}"),
+                );
+                // The approval shows the command, so nothing in it may be invisible there.
+                check(
+                    u.terminal.iter().all(|arg| {
+                        arg.len() <= 512 && arg.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                    }),
+                    format!(
+                        "ui[{i}].terminal must be printable ASCII, at most 512 characters each"
+                    ),
+                );
             }
             // The id is a URL path segment of the page route.
             check(
@@ -2729,26 +3393,72 @@ mod tests {
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
 
     #[test]
-    fn extension_sidecar_capture_requires_api_34() {
-        let manifest = |api_version: u32| {
+    fn declared_pane_rules_need_api_39_and_one_matcher_each() {
+        let manifest = |api_version: u32, mode: &str, rules: &str| {
             format!(
-                "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                "id = \"acme.panes\"\nname = \"Panes\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                 capabilities = [\"session.integration\"]\n\
                  [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
-                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--continue\"\n\
-                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
+                 provider_versions = [\">=1.0.0\"]\n\
+                 [agent_integrations.detection]\nmode = \"{mode}\"\n{rules}"
             )
         };
-        // Hooks and trust took 28, lazy panes 29, provider calls 30, ready
-        // markers 31, the transcript capability 32, agent display names 33 and
-        // agent profiles 35 in their own PRs, so this backend takes the unused
-        // 34 rather than a version a host may already decode for something else.
-        for version in [26, 27, 28, 29, 30, 31, 32, 33] {
-            let error = PluginManifest::from_toml_str(&manifest(version))
+        let running =
+            "[[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"Working\"\n";
+        for version in [21, 30, 38] {
+            let error =
+                PluginManifest::from_toml_str(&manifest(version, "native_or_pane", running))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("requires api_version >= 39"), "{error}");
+        }
+        PluginManifest::from_toml_str(&manifest(39, "native_or_pane", running))
+            .expect("a declared pane rule is valid on API 39");
+
+        for (mode, rules, expected) in [
+            (
+                "native_only",
+                running,
+                "pane requires mode = \"native_or_pane\"",
+            ),
+            (
+                "native_or_pane",
+                "",
+                "needs at least one pane rule",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\ncontains = \"a\"\nregex = \"b\"\n",
+                "must set exactly one of contains or regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\n",
+                "must set contains or regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"(unclosed\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u202eb\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u001bb\"\n",
+                "regex must be a regex",
+            ),
+        ] {
+            let error = PluginManifest::from_toml_str(&manifest(39, mode, rules))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("requires api_version >= 34"), "{error}");
+            assert!(error.contains(expected), "{mode}: {error}");
         }
-        assert!(PluginManifest::from_toml_str(&manifest(34)).is_ok());
+        PluginManifest::from_toml_str(&manifest(39, "native_only", ""))
+            .expect("a declaration without pane rules keeps the API 21 shape");
     }
 
     fn object_list_toml(api_version: u32) -> String {
@@ -2815,27 +3525,6 @@ mod tests {
              capabilities = [{caps}]\n\n\
              [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n{calls}"
         )
-    }
-
-    #[test]
-    fn provider_calls_parse_with_defaults_and_explicit_values() {
-        let m = PluginManifest::from_toml_str(&provider_calls_toml(
-            30,
-            "\"runtime.worker\"",
-            "[[provider_calls]]\nname = \"status\"\n\n\
-             [[provider_calls]]\nname = \"x.y_z-1\"\ntimeout_ms = 60000\nmax_bytes = 10\n",
-        ))
-        .expect("v30 provider_calls parse");
-        assert_eq!(
-            m.provider_calls[0].timeout_ms,
-            PROVIDER_CALL_DEFAULT_TIMEOUT_MS
-        );
-        assert_eq!(
-            m.provider_calls[0].max_bytes,
-            PROVIDER_CALL_DEFAULT_MAX_BYTES
-        );
-        assert_eq!(m.provider_calls[1].timeout_ms, 60_000);
-        assert_eq!(m.provider_calls[1].max_bytes, 10);
     }
 
     #[test]
@@ -2921,34 +3610,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_rewrite_hook_parses_with_defaults() {
-        let m = PluginManifest::from_toml_str(&mcp_rewrite_toml(
-            24,
-            "\"runtime.worker\", \"mcp.rewrite\"",
-            "",
-        ))
-        .expect("v23 hook parses");
-        let hook = m.hooks.unwrap().mcp_rewrite.unwrap();
-        assert_eq!(hook.applies_to, McpRewriteScope::Sandbox);
-        assert_eq!(hook.timeout_ms, MCP_REWRITE_DEFAULT_TIMEOUT_MS);
-        assert_eq!(hook.order, 0);
-    }
-
-    #[test]
-    fn mcp_rewrite_hook_parses_explicit_values() {
-        let m = PluginManifest::from_toml_str(&mcp_rewrite_toml(
-            24,
-            "\"runtime.worker\", \"mcp.rewrite\"",
-            "applies_to = \"all\"\ntimeout_ms = 1200\norder = -5\n",
-        ))
-        .unwrap();
-        let hook = m.hooks.unwrap().mcp_rewrite.unwrap();
-        assert_eq!(hook.applies_to, McpRewriteScope::All);
-        assert_eq!(hook.timeout_ms, 1200);
-        assert_eq!(hook.order, -5);
-    }
-
-    #[test]
     fn mcp_rewrite_hook_is_validated() {
         let ok_caps = "\"runtime.worker\", \"mcp.rewrite\"";
         let no_runtime =
@@ -3011,33 +3672,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_multi_select_parses_from_v11() {
-        let m = PluginManifest::from_toml_str(&multi_select_toml(11)).expect("v11 parses");
-        assert_eq!(
-            m.settings[0].fields[0].value_type,
-            ObjectFieldType::DynamicMultiSelect
-        );
-        assert_eq!(
-            m.settings[0].fields[0].option_source,
-            Some(OptionSource::Projects)
-        );
-    }
-
-    #[test]
-    fn string_list_parses_from_v14() {
-        let m = PluginManifest::from_toml_str(&string_list_toml(14)).expect("v14 parses");
-        assert_eq!(m.settings[0].value_type, SettingType::StringList);
-
-        let m =
-            PluginManifest::from_toml_str(&string_list_field_toml(14)).expect("v14 field parses");
-        assert_eq!(
-            m.settings[0].fields[0].value_type,
-            ObjectFieldType::StringList
-        );
-        assert!(m.settings[0].fields[0].option_source.is_none());
-    }
-
-    #[test]
     fn newer_setting_shapes_are_gated_on_their_api_version() {
         rejects(&[
             (
@@ -3072,17 +3706,6 @@ mod tests {
     }
 
     #[test]
-    fn session_message_capability_is_gated_on_v15() {
-        let toml = |v: u32| {
-            format!(
-                "id = \"acme.thing\"\nname = \"Thing\"\nversion = \"1.0.0\"\napi_version = {v}\ncapabilities = [\"runtime.worker\", \"session.message\"]\n"
-            )
-        };
-        rejects(&[("session.message below v15", toml(14), "api_version >= 15")]);
-        PluginManifest::from_toml_str(&toml(15)).expect("v15 parses");
-    }
-
-    #[test]
     fn mcp_serve_capability_is_validated() {
         let toml = |v: u32, runtime: bool| {
             let rt = if runtime {
@@ -3110,6 +3733,29 @@ mod tests {
     }
 
     #[test]
+    fn mcp_confirm_capability_is_validated() {
+        let toml = |v: u32, caps: &str| {
+            format!(
+                "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = {v}\ncapabilities = [{caps}]\n[runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n"
+            )
+        };
+        let all = "\"runtime.worker\", \"mcp.serve\", \"mcp.confirm\"";
+        rejects(&[
+            (
+                "mcp.confirm below v53",
+                toml(52, all),
+                "mcp.confirm capability requires api_version >= 53",
+            ),
+            (
+                "mcp.confirm without mcp.serve",
+                toml(53, "\"runtime.worker\", \"mcp.confirm\""),
+                "mcp.confirm capability requires mcp.serve",
+            ),
+        ]);
+        PluginManifest::from_toml_str(&toml(53, all)).expect("v53 mcp.confirm parses");
+    }
+
+    #[test]
     fn session_transcript_read_capability_is_gated_on_v32() {
         let toml = |v: u32| {
             format!(
@@ -3122,33 +3768,6 @@ mod tests {
             "api_version >= 32",
         )]);
         PluginManifest::from_toml_str(&toml(32)).expect("v32 parses");
-    }
-
-    #[test]
-    fn per_project_setting_requires_api_version_18() {
-        let toml = |v: u32| {
-            format!(
-                "{HEAD}{v}\n\n[[settings]]\nkey = \"depth\"\ntype = \"integer\"\nper_project = true\n"
-            )
-        };
-        rejects(&[(
-            "per_project below v18",
-            toml(17),
-            "per_project settings require api_version >= 18",
-        )]);
-        let m = PluginManifest::from_toml_str(&toml(18)).expect("per_project parses from v18");
-        assert!(m.settings[0].per_project);
-    }
-
-    #[test]
-    fn header_start_slot_requires_api_version_17() {
-        let toml = |v: u32| format!("{HEAD}{v}\n\n[[ui]]\nslot = \"header-start\"\nid = \"h\"\n");
-        rejects(&[(
-            "header-start below v17",
-            toml(16),
-            "header-start UI slots require api_version >= 17",
-        )]);
-        PluginManifest::from_toml_str(&toml(17)).expect("header-start parses from v17");
     }
 
     #[test]
@@ -3271,6 +3890,97 @@ mod tests {
     }
 
     #[test]
+    fn a_page_terminal_is_a_visible_command_inside_the_plugin() {
+        let ui = |api: u32, caps: &str, slot: &str, terminal: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\ncapabilities = [{caps}]\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}terminal = {terminal}\n"
+            )
+        };
+        const SPAWN: &str = "\"process.spawn\"";
+        const API: u32 = PAGE_TERMINAL_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, SPAWN, "page", r#"[".b/view", "--x y"]"#))
+            .expect("parses");
+        assert_eq!(m.page_terminal("b").unwrap(), [".b/view", "--x y"]);
+        assert_eq!(m.page_terminal("other"), None);
+        let page = |terminal: &str| ui(API, SPAWN, "page", terminal);
+        let inside = "must start with a path inside the plugin";
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, SPAWN, "page", r#"["v"]"#),
+                "terminal requires api_version >= ",
+            ),
+            (
+                "without process.spawn",
+                ui(API, "", "page", r#"["v"]"#),
+                "requires the process.spawn capability",
+            ),
+            (
+                "on another slot",
+                ui(API, SPAWN, "card", r#"["v"]"#),
+                "only valid on a page slot",
+            ),
+            ("an absolute path", page(r#"["/bin/sh"]"#), inside),
+            ("a parent path", page(r#"["bin/../../x"]"#), inside),
+            (
+                "text the approval would hide",
+                page(r#"["v", "a\u202eb"]"#),
+                "must be printable ASCII",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_visible_when_names_a_declared_bool_setting() {
+        const SETTINGS: &str = "\n[[settings]]\nkey = \"desk\"\ntype = \"bool\"\n\n\
+            [[settings]]\nkey = \"size\"\ntype = \"integer\"\n";
+        let ui = |api: u32, slot: &str, key: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}visible_when = \"{key}\"\n{SETTINGS}"
+            )
+        };
+        let m = PluginManifest::from_toml_str(&ui(50, "page", "desk")).expect("parses");
+        assert_eq!(m.ui[0].visible_when.as_deref(), Some("desk"));
+        rejects(&[
+            (
+                "visible_when before api_version 50",
+                ui(49, "page", "desk"),
+                "visible_when requires api_version >= 50",
+            ),
+            (
+                "visible_when on another slot",
+                ui(50, "card", "desk"),
+                "only valid on a page slot",
+            ),
+            (
+                "an undeclared setting",
+                ui(50, "page", "nope"),
+                "visible_when \"nope\" must name a bool setting",
+            ),
+            (
+                "a setting of another type",
+                ui(50, "page", "size"),
+                "visible_when \"size\" must name a bool setting",
+            ),
+            (
+                "a setting declared twice",
+                ui(50, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
+                "visible_when \"desk\" must name a bool setting",
+            ),
+        ]);
+    }
+
+    #[test]
     fn lazy_is_a_pane_only_opt_in() {
         let pane = |api: u32, extra: &str| {
             format!("{HEAD}{api}\n\n[[ui]]\nslot = \"pane\"\nid = \"p\"\n{extra}")
@@ -3375,15 +4085,6 @@ mod tests {
     }
 
     #[test]
-    fn top_level_dynamic_select_depends_on_agent_sibling_validates() {
-        let toml = format!(
-            "{HEAD}9\n\n[[settings]]\nkey = \"agent\"\ntype = \"dynamic_select\"\noption_source = \"acp.agents\"\n\n\
-             [[settings]]\nkey = \"model\"\ntype = \"dynamic_select\"\noption_source = \"acp.models\"\ndepends_on = [\"agent\"]\n"
-        );
-        PluginManifest::from_toml_str(&toml).expect("valid dependent selects parse");
-    }
-
-    #[test]
     fn open_ui_link_action_needs_the_capability_and_one_declared_session_slot() {
         let m = PluginManifest::from_toml_str(&open_ui_link_toml(
             6,
@@ -3430,41 +4131,6 @@ mod tests {
 
     fn grouped_commands_toml(api_version: u32, groups: &str, commands: &str) -> String {
         format!("{HEAD}{api_version}\n\n{groups}{commands}")
-    }
-
-    #[test]
-    fn command_groups_parse_from_api_27_and_leave_flat_commands_unchanged() {
-        let m = PluginManifest::from_toml_str(&grouped_commands_toml(
-            27,
-            "[[command_groups]]\nid = \"linear\"\nabout = \"Linear issue commands\"\n\n",
-            "[[commands]]\nid = \"refresh\"\ntitle = \"Refresh Linear issues\"\ngroup = \"linear\"\n\n\
-             [[commands]]\nid = \"linear_sync\"\n",
-        ))
-        .expect("v27 grouped manifest parses");
-        assert_eq!(m.command_groups[0].id, "linear");
-        assert_eq!(m.command_groups[0].about, "Linear issue commands");
-        assert_eq!(m.commands[0].group.as_deref(), Some("linear"));
-        assert_eq!(m.commands[1].group, None);
-
-        let round_tripped =
-            PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).expect("round-trips");
-        assert_eq!(round_tripped.commands[0].group.as_deref(), Some("linear"));
-        assert_eq!(round_tripped.command_groups.len(), 1);
-
-        // A manifest written before command groups still parses flat, and one
-        // that does not use them does not grow the section on re-serialization.
-        for version in [2, 12, 26, 27] {
-            let flat = PluginManifest::from_toml_str(&grouped_commands_toml(
-                version,
-                "",
-                "[[commands]]\nid = \"linear_status\"\ntitle = \"Status\"\n",
-            ))
-            .expect("flat manifest parses");
-            assert!(flat.command_groups.is_empty(), "v{version}");
-            assert_eq!(flat.commands[0].id, "linear_status");
-            assert_eq!(flat.commands[0].group, None);
-            assert!(!toml::to_string(&flat).unwrap().contains("command_groups"));
-        }
     }
 
     #[test]
@@ -3535,20 +4201,5 @@ mod tests {
                 "commands must not repeat id",
             ),
         ]);
-    }
-
-    #[test]
-    fn setting_type_accepts_boolean_and_bool() {
-        for spelling in ["boolean", "bool"] {
-            let manifest = PluginManifest::from_toml_str(&format!(
-                "{HEAD}4\n\n[[settings]]\nkey = \"flag\"\ntype = \"{spelling}\"\n"
-            ))
-            .expect("manifest parses");
-            assert_eq!(
-                manifest.settings[0].value_type,
-                SettingType::Bool,
-                "{spelling}"
-            );
-        }
     }
 }

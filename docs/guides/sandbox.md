@@ -10,6 +10,7 @@ Docker is the default. Podman and Apple Container are alternatives.
 aoe add --sandbox .
 aoe add --sandbox-image myregistry/custom:v1 .
 aoe add --sandbox -l .
+aoe add --no-sandbox .  # host session even with enabled_by_default on
 aoe remove <session>
 aoe remove <session> --keep-container
 ```
@@ -42,7 +43,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning. |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
@@ -63,6 +64,8 @@ environment = ["ANTHROPIC_API_KEY"]
 | `shared_credential` | `"host_seed"` | `"host_seed"` or `"separate_login"`: where the credential an agent shares across its sandboxes comes from (see [Shared credentials](#shared-credentials)); applies to every agent with a sandbox login, today Claude. `"separate_login"` is not supported with Apple Container. Global only |
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
+
+AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
 
 ## Volume mounts
 
@@ -233,8 +236,11 @@ sessions keep the shared store until they are started again.
 
 A sandbox still running during an upgrade remains pending: transcript capture
 pauses until it is stopped, isolated and launched again. If native configuration
-changes throughout isolation, that session remains pending; `aoe migrate`
-continues with other sessions and retries later. A running sandbox whose mounts
+changes throughout isolation, that session also remains pending.
+`aoe migrate` continues with other sessions, names the sandboxes whose native
+history isolation was deferred, and exits with a nonzero status. Address the reported
+blockers, such as stopping a sandbox container and its structured runner, then
+run `aoe migrate` again. A running sandbox whose mounts
 AoE cannot prove clear of `.aoe-sandbox-recovery` holds back moving any original
 there, and `aoe migrate` names it; launches that retire no original proceed.
 In the Daemon's environment, `AOE_DEFER_SANDBOX_MIGRATION=1` skips the move for

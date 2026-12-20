@@ -12,8 +12,9 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     let load = || {
         profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
     };
+    let agents = crate::acp::AgentRegistry::with_defaults();
     let mut response = session_response_from_instance_with_plan(
-        &crate::acp::AgentRegistry::with_defaults(),
+        &agents,
         inst,
         &crate::json_probe::Memo::default(),
         None,
@@ -27,13 +28,30 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
         response.agent_profile = crate::acp::agent_profiles::wire_for(
             crate::plugin::registry(),
+            &agents,
             key,
-            crate::acp::agent_profiles::custom_agent_names(load().session()),
+            load().session(),
             &crate::json_probe::Memo::default(),
         );
-        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
     }
     response
+}
+
+/// Sets what the row's Group decides about the Hidden section, which the session itself doesn't hold.
+pub(crate) fn overlay_hidden(
+    session: &mut SessionResponse,
+    profiles: &[crate::daemon::ProfileSnapshot],
+) {
+    session.hidden_group = profiles
+        .iter()
+        .find(|profile| profile.name == session.profile)
+        .and_then(|profile| crate::session::hiding_group(&session.group_path, &profile.groups))
+        .map(str::to_owned);
+    session.hidden = crate::session::listed_in_hidden(
+        session.hidden_at.is_some() || session.hidden_group.is_some(),
+        session.archived_at.is_some(),
+        session.trashed_at.is_some(),
+    );
 }
 
 /// The agent a row resolves its profile for: `agent_name`, else `tool`.
@@ -61,12 +79,13 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
-    // custom agents afterwards.
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply it
+    // afterwards.
     let agent_profile_wire = crate::acp::agent_profiles::wire_for(
         crate::plugin::registry(),
+        registry,
         agent_key(inst),
-        std::iter::empty(),
+        &crate::session::config::SessionConfig::default(),
         probes,
     );
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
@@ -95,11 +114,18 @@ pub(super) fn session_response_from_instance_with_plan(
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
         detect_as: inst.detect_as.clone(),
+        agent_name: inst.agent_name.clone().filter(|name| *name != inst.tool),
         agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
-        lifecycle_reservation: inst.lifecycle_reservation.clone(),
+        // Only the Daemon's host can check the owner.
+        lifecycle_reservation: inst.lifecycle_reservation.clone().map(|reservation| {
+            crate::session::LifecycleReservation {
+                owner: None,
+                ..reservation
+            }
+        }),
         lifecycle_generation: inst.lifecycle_generation,
         dormant: inst.is_shown_dormant(),
         idle_dormant_since: inst.idle_dormant_since.map(|t| t.to_rfc3339()),
@@ -108,7 +134,9 @@ pub(super) fn session_response_from_instance_with_plan(
         created_at: row.created_at.to_rfc3339(),
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
+        last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
+        last_error_evidence: row.last_error_evidence,
         initial_prompt_error: inst
             .pending_initial_turn
             .as_ref()
@@ -128,6 +156,9 @@ pub(super) fn session_response_from_instance_with_plan(
             .map(|w| w.created_at.to_rfc3339()),
         is_sandboxed: inst.is_sandboxed(),
         mcp_access: inst.mcp_access,
+        mcp_links: inst.mcp_links.clone(),
+        access_request: None,
+        plugin_prompts: Vec::new(),
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()
@@ -139,6 +170,13 @@ pub(super) fn session_response_from_instance_with_plan(
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
         ignored_at: timestamp(row.ignored_at),
+        hidden_at: timestamp(row.hidden_at),
+        hidden: crate::session::listed_in_hidden(
+            row.hidden_at.is_some(),
+            row.archived_at.is_some(),
+            row.trashed_at.is_some(),
+        ),
+        hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
@@ -220,7 +258,6 @@ pub(super) fn session_response_from_instance_with_plan(
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
-        claude_fullscreen: inst.tool == "claude" && agent_profile_wire.fullscreen,
         agent_profile: agent_profile_wire,
         // A session converted by `attach_project` (#3103) has a real
         // `workspace_info`, so both repos list here with no special case.
@@ -250,12 +287,23 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         workspace_cleanup_on_delete: inst.workspace_info.as_ref().map(|w| w.cleanup_on_delete),
+        suggestion: inst.suggestion.as_ref().map(|origin| SessionSuggestion {
+            provider_id: origin.provider_id.clone(),
+            provider_name: crate::plugin::suggestions::provider_name(&origin.provider_id)
+                .unwrap_or_else(|| origin.provider_id.clone()),
+            id: origin.id.clone(),
+            profile: origin.profile.clone(),
+            source_url: origin.source_url.clone(),
+        }),
         warnings: Vec::new(),
         plan_summary,
         next_wakeup_at,
         next_wakeup_reason,
         monitor_active,
         monitor_description,
+        // Overlaid in list_sessions; single-session responses omit it.
+        subagents: Vec::new(),
+        subagents_total: 0,
     }
 }
 

@@ -1,9 +1,11 @@
 //! The shared plugin view-model: one Rust description of a plugin that both the
 
-use aoe_plugin_api::UiSlot;
+use aoe_plugin_api::{UiContribution, UiSlot};
 use serde::Serialize;
 
-use super::registry::LoadedPlugin;
+use super::registry::{LoadedPlugin, PluginRegistry};
+use super::ui_state::{TerminalPage, TerminalPageState};
+use crate::session::Config;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PluginView {
@@ -48,6 +50,14 @@ pub struct PluginPageView {
     pub capabilities: Vec<String>,
     /// The page opted in to receive the `?link=` value of its dashboard URL.
     pub deep_link: bool,
+    /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
+    pub placement: &'static str,
+    /// The page opted in to showing the session it opens in a split pane.
+    pub split_view: bool,
+    /// The page's `visible_when` setting is off: the dashboard leaves the page out of its lists, and a direct link still opens it.
+    pub hidden: bool,
+    /// Lets the dashboard tell an open page that another version of its file is installed.
+    pub revision: Option<String>,
 }
 
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
@@ -94,12 +104,34 @@ impl LoadedPlugin {
             .collect()
     }
 
-    pub fn pages(&self) -> impl Iterator<Item = PluginPageView> + '_ {
+    pub fn has_conditional_page(&self) -> bool {
+        self.manifest.ui.iter().any(|u| u.visible_when.is_some())
+    }
+
+    /// A `bool` setting's value in the global config, the only layer plugin settings share across
+    /// profiles and projects; unset falls back to the declared default, then to off.
+    fn bool_setting(&self, config: &Config, key: &str) -> bool {
+        config
+            .plugins
+            .get(self.id())
+            .and_then(|plugin| plugin.settings.get(key)?.as_bool())
+            .or_else(|| {
+                let setting = self.manifest.settings.iter().find(|s| s.key == key)?;
+                setting.default.as_ref()?.as_bool()
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn pages<'a>(
+        &'a self,
+        config: &'a Config,
+        registry: &'a PluginRegistry,
+    ) -> impl Iterator<Item = PluginPageView> + 'a {
         self.manifest
             .ui
             .iter()
             .filter(|u| u.slot == UiSlot::Page)
-            .map(|u| PluginPageView {
+            .map(move |u| PluginPageView {
                 plugin_id: self.id().to_string(),
                 id: u.id.clone(),
                 title: u.title.clone().unwrap_or_default(),
@@ -107,6 +139,45 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
+                placement: u.placement.unwrap_or_default().as_str(),
+                split_view: u.split_view,
+                hidden: self.hides(u, config),
+                revision: registry
+                    .page_revision(&page_url(self.id(), &u.id))
+                    .map(str::to_string),
             })
+    }
+
+    fn hides(&self, ui: &UiContribution, config: &Config) -> bool {
+        ui.visible_when
+            .as_deref()
+            .is_some_and(|key| !self.bool_setting(config, key))
+    }
+
+    /// The pages with a terminal view that the TUI lists: an unapproved plugin's too, so its row
+    /// can say why it doesn't open.
+    pub fn terminal_pages<'a>(
+        &'a self,
+        config: &'a Config,
+    ) -> impl Iterator<Item = TerminalPage> + 'a {
+        let state = if self.active() {
+            Some(TerminalPageState::Ready)
+        } else {
+            (self.enabled && self.needs_reapproval()).then_some(TerminalPageState::NeedsApproval)
+        };
+        state.into_iter().flat_map(move |state| {
+            self.manifest
+                .ui
+                .iter()
+                .filter(move |u| {
+                    u.slot == UiSlot::Page && !u.terminal.is_empty() && !self.hides(u, config)
+                })
+                .map(move |u| TerminalPage {
+                    plugin_id: self.id().to_string(),
+                    id: u.id.clone(),
+                    title: u.title.clone().unwrap_or_default(),
+                    state,
+                })
+        })
     }
 }

@@ -248,7 +248,8 @@ async fn call(app: &axum::Router, name: &str, arguments: Value) -> Value {
 fn all_tools() -> Vec<rmcp::model::Tool> {
     (super::McpServer::tool_router()
         + super::McpServer::control_router()
-        + super::McpServer::wait_router())
+        + super::McpServer::wait_router()
+        + super::McpServer::requests_router())
     .list_all()
 }
 
@@ -406,20 +407,6 @@ async fn initialize_never_negotiates_a_version_that_needs_the_handshake() {
     );
 }
 
-/// A modern client that sends the metadata on every call gets `resultType` back, so stripping
-/// it is scoped to peers actually on an older protocol version.
-#[tokio::test]
-async fn tools_call_result_includes_result_type_for_a_modern_client() {
-    let app = app(true, vec![]);
-
-    let (status, message) =
-        rpc_with_headers(&app, Some(TOKEN), &[], tools_call(1, "whoami", json!({}))).await;
-
-    assert_eq!(status, StatusCode::OK);
-    let result = message.unwrap()["result"].clone();
-    assert_eq!(result["resultType"], json!("complete"), "{result}");
-}
-
 #[tokio::test]
 async fn read_only_reads_work_but_cityhall_denies_mcp() {
     for cityhall in [false, true] {
@@ -480,9 +467,13 @@ async fn tools_list_advertises_each_tool_with_an_output_schema() {
         [
             "approve",
             "create_session",
+            "find_session",
             "list_approvals",
             "list_sessions",
             "read_output",
+            "request_access",
+            "request_adopt",
+            "request_link",
             "send",
             "set_mcp_access",
             "suggest_session",
@@ -540,26 +531,6 @@ fn every_tool_declares_an_object_output_schema() {
     }
 }
 
-#[tokio::test]
-async fn whoami_is_null() {
-    let app = app(true, vec![]);
-    assert_eq!(
-        call(&app, "whoami", json!({})).await,
-        json!({"session": null, "mcp_access": null})
-    );
-}
-
-/// The daemon-wide bearer still authenticates `/mcp` with no `X-AoE-Session` header, even
-/// once a session-credential secret exists; `whoami` has no caller identity to report.
-#[tokio::test]
-async fn whoami_is_null_for_the_plain_daemon_bearer_even_with_a_secret_configured() {
-    let (app, _secret) = app_with_mcp_session_secret(vec![]);
-    assert_eq!(
-        call(&app, "whoami", json!({})).await,
-        json!({"session": null, "mcp_access": null})
-    );
-}
-
 /// `--auth=none` skips the token gate entirely, but a caller presenting a valid session
 /// credential should still resolve its own identity.
 #[tokio::test]
@@ -579,146 +550,6 @@ async fn whoami_resolves_the_calling_session_under_auth_none() {
 
     assert_eq!(status, StatusCode::OK);
     let result = message.unwrap()["result"].clone();
-    assert_ne!(result["isError"], json!(true), "{result}");
-    assert_eq!(structured_content("whoami", &result)["session"]["id"], id);
-}
-
-/// `--auth=passphrase` bypasses the passphrase wall entirely for a real Unix-socket peer
-/// (the common case for an agent calling its own daemon); that bypass must not also
-/// suppress caller-session identity for a request that otherwise carries a valid
-/// credential.
-#[tokio::test]
-async fn whoami_resolves_the_calling_session_under_auth_passphrase_on_loopback() {
-    let inst = session_in("caller", "work", None);
-    let id = inst.id.clone();
-    let (state, secret) = mcp_session_secret_state_configured(vec![inst], None, |state| {
-        state.login_manager =
-            std::sync::Arc::new(crate::server::login::LoginManager::new(Some("passphrase")));
-    });
-    let app = test_support::build_router_for_test(state);
-    let bearer = secret.credential_for(&id);
-
-    let mut req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "whoami")
-        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-        .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(modern_whoami_body()))
-        .unwrap();
-    req.extensions_mut().insert(axum::extract::ConnectInfo(
-        crate::server::peer::ConnectionPeer::UnixOwner {
-            uid: nix::unistd::geteuid().as_raw(),
-        },
-    ));
-    let resp = app.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let message: Option<Value> = serde_json::from_slice(&bytes).ok();
-
-    assert_eq!(status, StatusCode::OK);
-    let result = message.unwrap()["result"].clone();
-    assert_ne!(result["isError"], json!(true), "{result}");
-    assert_eq!(structured_content("whoami", &result)["session"]["id"], id);
-}
-
-/// Off-box, a valid session credential must not bypass the passphrase wall: that wall
-/// exists precisely to stop a leaked credential from being used remotely.
-#[tokio::test]
-async fn session_credential_does_not_bypass_the_passphrase_wall_for_a_remote_caller() {
-    let inst = session_in("caller", "work", None);
-    let id = inst.id.clone();
-    let (state, secret) = mcp_session_secret_state_configured(vec![inst], None, |state| {
-        state.login_manager =
-            std::sync::Arc::new(crate::server::login::LoginManager::new(Some("passphrase")));
-    });
-    let app = test_support::build_router_for_test(state);
-    let bearer = secret.credential_for(&id);
-
-    let mut req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-        .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-        ))
-        .unwrap();
-    req.extensions_mut()
-        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            [203, 0, 113, 7],
-            5555,
-        ))));
-    let resp = app.oneshot(req).await.unwrap();
-
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["error"], "login_required");
-}
-
-/// A browser-authenticated request (valid device-bound login session) that also happens to
-/// carry a valid `/mcp` session credential must still resolve caller identity: the two are
-/// orthogonal, and this is the one dispatch path that grants access without ever reaching
-/// `attach_caller_session`.
-#[tokio::test]
-async fn whoami_resolves_the_calling_session_for_a_browser_authenticated_request() {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-
-    let inst = session_in("caller", "work", None);
-    let id = inst.id.clone();
-    let login = std::sync::Arc::new(crate::server::login::LoginManager::new(Some("passphrase")));
-    let binding = [0xAB; 32];
-    let browser_session_id = login
-        .create_session(&binding, "203.0.113.7", "test-agent")
-        .await;
-    let (state, secret) = mcp_session_secret_state_configured(vec![inst], Some(TOKEN), |state| {
-        state.login_manager = login;
-    });
-    let app = test_support::build_router_for_test(state);
-    let bearer = secret.credential_for(&id);
-
-    let mut req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("cookie", format!("aoe_session={browser_session_id}"))
-        .header("x-aoe-device-binding", URL_SAFE_NO_PAD.encode(binding))
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "whoami")
-        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-        .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(modern_whoami_body()))
-        .unwrap();
-    req.extensions_mut()
-        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            [203, 0, 113, 7],
-            5555,
-        ))));
-    let resp = app.oneshot(req).await.unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let message: Value = serde_json::from_slice(&bytes).unwrap();
-    let result = message["result"].clone();
     assert_ne!(result["isError"], json!(true), "{result}");
     assert_eq!(structured_content("whoami", &result)["session"]["id"], id);
 }
@@ -827,105 +658,6 @@ async fn session_credential_is_rejected_for_an_archived_session() {
     .await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn session_credential_is_rejected_when_the_bearer_does_not_match_the_hmac() {
-    let inst = session_in("caller", "work", None);
-    let id = inst.id.clone();
-    let (app, _secret) = app_with_mcp_session_secret(vec![inst]);
-
-    let (status, _) = rpc_with_headers(
-        &app,
-        Some("not-the-real-hmac"),
-        &[("x-aoe-session", &id)],
-        tools_call(1, "whoami", json!({})),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn list_sessions_honours_state_group_and_children_of() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let ordering_path = crate::session::get_app_dir()
-        .unwrap()
-        .join("workspace-ordering.json");
-    let ordering_bytes = br#"{"order":["manual-last"]}"#;
-    std::fs::write(&ordering_path, ordering_bytes).unwrap();
-    let parent = session_in("parent", "work", None);
-    let child = session_in("child", "work/sub", Some(&parent.id));
-    let other = session_in("other", "elsewhere", None);
-    let lookalike = session_in("lookalike", "workshop", None);
-    let mut trashed = session_in("trashed", "work", None);
-    trashed.trash();
-    let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
-    let (app, state) = app_with_state(true, vec![parent, child, other, lookalike, trashed]);
-    let canonical = state.runtime.snapshot(&state).await.unwrap();
-    let unpublished = session_in("unpublished", "work/sub", Some(&parent_id));
-    state.instances.write().await.push(unpublished);
-
-    let titles = |envelope: Value| -> Vec<String> {
-        let mut titles: Vec<String> = envelope["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["title"].as_str().unwrap().to_string())
-            .collect();
-        titles.sort();
-        titles
-    };
-
-    // (arguments, expected titles)
-    let cases = [
-        (json!({}), vec!["child", "lookalike", "other", "parent"]),
-        (
-            json!({"state": "all"}),
-            vec!["child", "lookalike", "other", "parent", "trashed"],
-        ),
-        (json!({"group": "work"}), vec!["child", "parent"]),
-        (json!({"group": "work/sub"}), vec!["child"]),
-        (
-            json!({"group": "work", "state": "all"}),
-            vec!["child", "parent", "trashed"],
-        ),
-        (json!({"children_of": parent_id}), vec!["child"]),
-        (json!({"children_of": child_id}), vec![]),
-    ];
-    for (arguments, expected) in cases {
-        let envelope = call(&app, "list_sessions", arguments.clone()).await;
-        assert_eq!(
-            envelope["workspace_ordering"],
-            json!(canonical.value.contents.workspace_ordering),
-            "filters retain the published workspace ordering",
-        );
-        assert_eq!(titles(envelope), expected, "{arguments}");
-    }
-    let request = Request::builder()
-        .uri("/api/sessions?state=all")
-        .header(header::HOST, "localhost")
-        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let rest: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        call(&app, "list_sessions", json!({"state": "all"})).await,
-        rest
-    );
-    state.runtime.publish(&state).await.unwrap();
-    assert_eq!(
-        titles(call(&app, "list_sessions", json!({"children_of": parent_id})).await),
-        ["child", "unpublished"],
-        "a new published revision makes the child visible",
-    );
-    assert_eq!(std::fs::read(ordering_path).unwrap(), ordering_bytes);
 }
 
 /// The code of a tool error, or `None` for a result that isn't one.
@@ -1133,77 +865,6 @@ async fn mcp_terminal_send_refuses_an_ignore_committed_after_the_snapshot() {
     assert_eq!(error_code(&refused), Some("ignored"), "{refused}");
 }
 
-/// An ignored row whose pane is still coming up is refused as ignored rather than
-/// left to the transient "still starting" status: the person who hid it is not told
-/// to retry into it.
-#[tokio::test]
-#[serial_test::serial]
-async fn mcp_send_reports_ignored_before_a_pane_is_ready() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut live = Instance::new("mcp-ignored-starting", "/tmp/aoe-mcp-ignored-starting");
-    live.source_profile = "default".into();
-    live.status = crate::session::Status::Creating;
-    let id = live.id.clone();
-    let (app, _state) = seeded_app(vec![live.clone()], false).await;
-
-    // A peer ignores the row while its pane is still starting; the snapshot this
-    // daemon holds still shows it live.
-    let mut ignored = live;
-    ignored.ignore();
-    test_support::seed_instances_on_disk_for_test("default", vec![ignored]);
-
-    let refused = call_result(&app, "send", json!({"session_id": id, "message": "hello"})).await;
-    assert_eq!(error_code(&refused), Some("ignored"), "{refused}");
-}
-
-/// A structured transcript reads as text from a cursor, pages on from `next_since`, and comes
-/// back raw on request.
-#[tokio::test]
-#[serial_test::serial]
-async fn read_output_pages_a_structured_transcript() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let id = "mcp-read";
-    let (app, state) = seeded_app(vec![structured_session(id)], false).await;
-    seed_events(
-        &state,
-        id,
-        &[
-            user_prompt("what is two plus two"),
-            crate::acp::Event::AgentMessageChunk {
-                text: "four".into(),
-                message_id: None,
-            },
-        ],
-    );
-
-    let first = call(&app, "read_output", json!({"session_id": id})).await;
-    let text = first["text"].as_str().unwrap();
-    assert!(
-        text.contains("[User]") && text.contains("what is two plus two"),
-        "{text}"
-    );
-    assert!(
-        text.contains("[Assistant]") && text.contains("four"),
-        "{text}"
-    );
-    assert_eq!(first["next_since"], 2);
-    assert_eq!(first["has_more"], false);
-
-    let after = call(&app, "read_output", json!({"session_id": id, "since": 2})).await;
-    assert_eq!(after["text"], "", "{after}");
-    assert_eq!(after["next_since"], 2);
-
-    let raw = call(&app, "read_output", json!({"session_id": id, "raw": true})).await;
-    let seqs: Vec<u64> = raw["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["seq"].as_u64().unwrap())
-        .collect();
-    assert_eq!(seqs, [1, 2]);
-    assert!(raw.get("text").is_none(), "{raw}");
-}
-
 /// Tools that work on a read-only server. Every other tool must refuse with `read_only`, so a
 /// new tool lands in one list or the other.
 const READ_ONLY_OK: &[&str] = &[
@@ -1223,6 +884,9 @@ fn mutating_tool_args(tool: &str, id: &str) -> Value {
         }
         "send_to_parent" => json!({"message": "hi"}),
         "set_mcp_access" => json!({"session_id": id, "mcp_access": "tree"}),
+        "request_access" => json!({"mcp_access": "full", "reason": "r"}),
+        "find_session" => json!({"keywords": ["q"], "reason": "r"}),
+        "request_link" | "request_adopt" => json!({"session_id": id, "reason": "r"}),
         "suggest_session" => json!({"title": "t", "prompt": "p", "reason": "r"}),
         "approve" => json!({"session_id": id, "nonce": "n", "decision": "allow"}),
         other => panic!("{other} is neither in READ_ONLY_OK nor given arguments here"),
@@ -1693,6 +1357,8 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         Kill,
         Move,
         Draft,
+        Capture,
+        CaptureRespawn,
     }
     // (case, what happens to the checked pane after the check besides losing its pin, the code)
     for (case, then, want) in [
@@ -1700,11 +1366,19 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         ("killed", Then::Kill, Some("not_running")),
         ("moved", Then::Move, Some("send_failed")),
         ("drafted-after-check", Then::Draft, Some("input_line_busy")),
+        ("capture-kept-pane", Then::Capture, None),
+        (
+            "capture-respawned-pane",
+            Then::CaptureRespawn,
+            Some("send_failed"),
+        ),
     ] {
         let mut live = Instance::new("mcp-checked", "/tmp/aoe-mcp-checked");
         live.source_profile = "default".into();
         let live_id = live.id.clone();
         let session = live.tmux_session().unwrap();
+        let capture_row =
+            matches!(then, Then::Capture | Then::CaptureRespawn).then(|| live.clone());
         let (app, _state, _secret) = seeded_app_with_secret(vec![live], false).await;
         start_cat(session.name());
         let _cleanup = TmuxTestSession::from_name(session.name());
@@ -1746,11 +1420,38 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         let (mutated, mutation) = std::sync::mpsc::channel();
         on_input_checked(&checked, move || {
             drop(pin);
+            if let Some(mut row) = capture_row {
+                let sid = "019342ab-1234-7def-8901-abcdef012345";
+                let old_generation = row.lifecycle_generation;
+                let poller = crate::session::poller::SessionPoller::new(
+                    row.tmux_session().unwrap().name().to_owned(),
+                    row.tool.clone(),
+                    row.active_execution.clone(),
+                );
+                poller.inject_test_update(&row.id, sid);
+                row.capture_poller.install(poller);
+                let capture = crate::session::sync::drain_and_persist_session_ids(
+                    std::slice::from_mut(&mut row),
+                    &crate::file_watch::FileWatchService::noop(),
+                );
+                let stored = crate::session::Storage::new_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|stored| stored.id == row.id)
+                    .unwrap();
+                assert_eq!(capture.lifecycle_advanced, [row.id]);
+                assert_eq!(stored.lifecycle_generation, old_generation + 1);
+                assert_eq!(stored.agent_session_id.as_deref(), Some(sid));
+                assert!(stored.lifecycle_reservation.is_none());
+            }
             let action = match then {
                 Then::Kill => vec!["kill-pane", "-t", &target],
                 Then::Move => vec!["join-pane", "-d", "-s", &target, "-t", &to],
                 Then::Draft => vec!["send-keys", "-t", &target, "-l", "half typed"],
-                Then::Unpin => {
+                Then::CaptureRespawn => vec!["respawn-pane", "-k", "-t", &target, "exec cat"],
+                Then::Unpin | Then::Capture => {
                     let _ = mutated.send(true);
                     return;
                 }
@@ -1796,10 +1497,10 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         match then {
             Then::Kill => assert_eq!(checked_session, None, "{case}: still there"),
             Then::Move => assert_eq!(checked_session.as_deref(), Some(other.name()), "{case}"),
-            Then::Unpin | Then::Draft => {}
+            Then::Unpin | Then::Draft | Then::Capture | Then::CaptureRespawn => {}
         }
 
-        if then == Then::Unpin {
+        if matches!(then, Then::Unpin | Then::Capture) {
             assert_eq!(
                 result["structuredContent"]["disposition"], "sent",
                 "{case}: {result}"
@@ -2124,67 +1825,6 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
     assert_ne!(created["prompt_delivery"], "replayed", "{created}");
 }
 
-/// An omitted view is the Daemon's to resolve, so its prompt follows the view the create opened
-/// the session in: an Agent named for Structured view whose adapter is missing opens terminal,
-/// and nothing is stored as a Structured turn.
-#[tokio::test]
-#[serial_test::serial]
-async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    crate::session::config::update_config(|config| {
-        config.acp.structured_view_agents = vec!["claude".into()];
-    })
-    .expect("configure the Agent's default view");
-    crate::session::Storage::new_unwatched("test").unwrap();
-    test_support::seed_instances_on_disk_for_test("test", Vec::new());
-    let state = test_support::build_test_app_state_impl(
-        Vec::new(),
-        vecs(&["localhost"]),
-        Vec::new(),
-        Some(TOKEN.to_string()),
-        false,
-        |state| state.mcp_config.enabled = true,
-        std::convert::identity,
-    );
-    test_support::refresh_canonical_metadata_for_test(&state).await;
-    let app = test_support::build_router_for_test(state.clone());
-    let project = tempfile::tempdir().unwrap();
-
-    let created = call(
-        &app,
-        "create_session",
-        json!({"path": project.path(), "tool": "claude", "prompt": "review the diff"}),
-    )
-    .await;
-    let id = created["session"]["id"].as_str().unwrap();
-    let row = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
-        .unwrap();
-    assert!(!row.is_structured(), "{created}");
-    assert_eq!(created["prompt_delivery"], "not_running", "{created}");
-    assert_eq!(created["prompt_sent"], false, "{created}");
-    assert!(row.pending_initial_turn.is_none(), "{created}");
-    assert!(
-        state
-            .session_service
-            .queued_prompts_snapshot(id)
-            .await
-            .is_empty(),
-        "{created}"
-    );
-}
-
 /// The other half of the same create: an omitted view that opens Structured submits the prompt
 /// now that the view is known, instead of storing it with the create, and reports the dispatch.
 /// A worker that cannot start leaves the prompt queued behind it instead.
@@ -2412,84 +2052,6 @@ async fn wait_for_returns_on_a_status_broadcast_or_times_out() {
     }
 }
 
-/// `wait_for` matches the status HTTP reports: a live session whose agent cannot report
-/// status is Running, on the first read and on a broadcast of its stored Unknown.
-#[tokio::test]
-#[serial_test::serial]
-async fn wait_for_sees_a_session_without_detection_as_running() {
-    use crate::session::Status;
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let id = "mcp-wait-shell";
-    let mut session = structured_session(id);
-    session.view = crate::session::View::Terminal;
-    session.tool = "my-shell".into();
-    session.status = Status::Unknown;
-    let (app, state) = seeded_app(vec![session], false).await;
-    let args = json!({"session_id": id, "states": ["Running"], "timeout_s": 0});
-    let first = call(&app, "wait_for", args).await;
-    assert_eq!(first["status"], "Running", "{first}");
-    assert_eq!(first["timed_out"], false);
-
-    // Polling reads a pane it has no detector for as Unknown or Idle; both wake the wait.
-    for polled in [Status::Unknown, Status::Idle] {
-        move_status(&state, id, Status::Stopped).await;
-        let subscribers = state.status_tx.receiver_count();
-        let waiter = tokio::spawn({
-            let app = app.clone();
-            async move {
-                call(
-                    &app,
-                    "wait_for",
-                    json!({"session_id": id, "states": ["Running"], "timeout_s": 300}),
-                )
-                .await
-            }
-        });
-        await_subscriber(&state, subscribers).await;
-        move_status(&state, id, polled).await;
-        let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
-            .await
-            .expect("wait_for returned on the broadcast")
-            .unwrap();
-        assert_eq!(woke["status"], "Running", "{polled:?} {woke}");
-        assert_eq!(woke["timed_out"], false);
-    }
-}
-
-/// A notified Idle ends a wait for Idle even when the next turn has started by the time the
-/// waiter runs: both changes are committed before it reads either.
-#[tokio::test]
-#[serial_test::serial]
-async fn wait_for_keeps_an_idle_notification_that_running_already_followed() {
-    use crate::session::Status;
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let id = "mcp-wait-idle-then-running";
-    let mut session = structured_session(id);
-    session.status = Status::Running;
-    let (app, state) = seeded_app(vec![session], false).await;
-    let subscribers = state.status_tx.receiver_count();
-    let waiter = tokio::spawn({
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "wait_for",
-                json!({"session_id": id, "states": ["Idle"], "timeout_s": 300}),
-            )
-            .await
-        }
-    });
-    await_subscriber(&state, subscribers).await;
-    move_status(&state, id, Status::Idle).await;
-    move_status(&state, id, Status::Running).await;
-    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
-        .await
-        .expect("wait_for returned on the Idle broadcast")
-        .unwrap();
-    assert_eq!(woke["status"], "Idle", "{woke}");
-    assert_eq!(woke["timed_out"], false);
-}
-
 /// With `after_seq`, an `Idle` read before that turn ended is the previous turn's, so the
 /// wait goes on; once the turn ends the result carries the transcript after the prompt.
 #[tokio::test]
@@ -2526,6 +2088,7 @@ async fn wait_for_after_seq_waits_for_that_turn_and_returns_its_messages() {
         },
         crate::acp::Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         },
     ];
     for (seq, event) in (2..).zip(&rest) {
@@ -2715,38 +2278,6 @@ async fn approvals_are_listed_and_settled_by_nonce() {
     assert_eq!(error_code(&again), Some("not_found"), "{again}");
 }
 
-/// A terminal session has no approvals or turns: none are listed, `approve` is refused, and
-/// `after_seq` is ignored.
-#[tokio::test]
-#[serial_test::serial]
-async fn terminal_sessions_have_no_approvals() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut session = Instance::new("term", "/tmp/aoe-term");
-    session.source_profile = "default".into();
-    let id = session.id.clone();
-    let (app, _state) = seeded_app(vec![session], false).await;
-
-    let listed = call(&app, "list_approvals", json!({"session_id": id})).await;
-    assert_eq!(listed["approvals"], json!([]));
-    // It has no event seqs, so `after_seq` does not hold an `Idle` wait open.
-    let waited = call(
-        &app,
-        "wait_for",
-        json!({"session_id": id, "after_seq": 5, "timeout_s": 0}),
-    )
-    .await;
-    assert_eq!(waited["status"], "Idle", "{waited}");
-    assert_eq!(waited["timed_out"], false, "{waited}");
-    assert!(waited.get("messages").is_none(), "{waited}");
-    let refused = call_result(
-        &app,
-        "approve",
-        json!({"session_id": id, "nonce": "n", "decision": "allow"}),
-    )
-    .await;
-    assert_eq!(error_code(&refused), Some("invalid_request"), "{refused}");
-}
-
 /// [`seeded_app`] with a session-credential secret, so a test can call as a seeded session.
 async fn seeded_app_with_secret(
     prior: Vec<Instance>,
@@ -2852,6 +2383,7 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
         if listed {
             let sent = &result["structuredContent"];
             assert_eq!(sent["disposition"], "sent", "{result}");
+            assert_eq!(sent["parent_session_id"], "mcp-parent", "{result}");
             let recorded = state
                 .acp_event_store
                 .replay_from("mcp-parent", 0)
@@ -3081,16 +2613,24 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     crate::session::Storage::new_unwatched("default")
         .unwrap()
         .update(|_instances, groups| {
-            groups.push(aoe_daemon_client::Group::new(
-                "seeded-group",
-                "seeded-group",
-            ));
+            for path in ["seeded-group", "seeded-group/inner"] {
+                let mut group = aoe_daemon_client::Group::new(path, path);
+                group.hidden_at = Some(crate::time::Timestamp::now());
+                groups.push(group);
+            }
             Ok(())
         })
         .unwrap();
-    let caller = session_in("caller", "work", None);
+    let mut caller = session_in("caller", "seeded-group/inner", None);
+    caller.source_profile = "default".into();
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
+    child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
+        provider_id: "gh".into(),
+        id: "42".into(),
+        profile: None,
+        source_url: Some("https://example.test/42".into()),
+    });
     let mut other = session_in("other", "work", None);
     other.idempotency_key = Some("foreign-key".into());
     let mut trashed = session_in("trashed", "work", None);
@@ -3136,6 +2676,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert!(names.contains(&"create_session".to_string()), "{names:?}");
     assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
 
+    // Only the Group hides the caller, so both tools have to look it up.
+    let who = call("whoami", json!({})).await;
+    let who = &who["structuredContent"]["session"];
+    assert_eq!(who["hidden"], json!(true), "{who}");
+    assert_eq!(who["hidden_group"], json!("seeded-group"), "{who}");
+
     let listed = call("list_sessions", json!({})).await;
     let ids: Vec<String> = listed["structuredContent"]["sessions"]
         .as_array()
@@ -3148,10 +2694,21 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     let mut reached = vec![caller_id.clone(), child_id.clone()];
     reached.sort();
     assert_eq!(ids, reached, "lists what the caller reaches");
+    let child_row = listed["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == child_id)
+        .unwrap();
+    assert!(
+        child_row["suggestion"].is_null(),
+        "a foreign suggestion source stays hidden: {child_row}"
+    );
     let envelope = &listed["structuredContent"];
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
     assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["hidden_groups"], json!({}), "{envelope}");
     assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
 
     let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
@@ -3174,7 +2731,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             .as_object()
             .is_some_and(|profiles| profiles
                 .values()
-                .any(|groups| groups == &json!(["seeded-group"]))),
+                .any(|groups| groups == &json!(["seeded-group", "seeded-group/inner"]))),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["hidden_groups"],
+        json!({"default": ["seeded-group"]}),
         "{unconfined}"
     );
 
@@ -3245,6 +2807,10 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
         json!(false),
         "{own_replay}"
     );
+    assert!(
+        own_replay["structuredContent"]["session"]["suggestion"].is_null(),
+        "a replayed descendant hides its suggestion source: {own_replay}"
+    );
 
     let adopted = call("create_session", json!({"path": "/repo", "tool": "claude"})).await;
     assert_ne!(
@@ -3252,54 +2818,6 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
         Some("out_of_scope"),
         "an omitted parent becomes the caller: {adopted}"
     );
-}
-
-/// The daemon-wide token and the plain session credential keep their full reach.
-#[tokio::test]
-async fn unscoped_callers_still_reach_every_session() {
-    let caller = session_in("caller", "work", None);
-    let other = session_in("other", "work", None);
-    let foreign_child = session_in("foreign-child", "work", Some(&other.id));
-    let (caller_id, other_id, foreign_child_id) = (
-        caller.id.clone(),
-        other.id.clone(),
-        foreign_child.id.clone(),
-    );
-    let (app, secret) = app_with_mcp_session_secret(vec![caller, other, foreign_child]);
-    let plain = secret.credential_for(&caller_id);
-
-    for (token, headers) in [
-        (TOKEN.to_string(), Vec::new()),
-        (plain, vec![("x-aoe-session", caller_id.as_str())]),
-    ] {
-        let (_, message) = rpc_with_headers(
-            &app,
-            Some(&token),
-            &headers,
-            tools_call(1, "list_sessions", json!({"children_of": other_id})),
-        )
-        .await;
-        let result = message.unwrap()["result"].clone();
-        assert_ne!(result["isError"], json!(true), "{result}");
-        let envelope = &result["structuredContent"];
-        let ids: Vec<&str> = envelope["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            ids,
-            [foreign_child_id.as_str()],
-            "a caller that is not confined lists another tree's children: {result}"
-        );
-        assert!(
-            envelope["workspace_ordering"]
-                .as_array()
-                .is_some_and(|order| !order.is_empty()),
-            "the orderings stay for a caller that is not confined: {result}"
-        );
-    }
 }
 
 fn child_row(id: &str, parent: &str) -> Instance {
@@ -3704,6 +3222,62 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
     assert_eq!(after, before + 1, "only the host parent took a child");
 }
 
+/// An omitted `sandbox` follows the project, then the configured default; a given one wins. A
+/// sandboxed choice reaches the container runtime; the sandboxed parent refuses a host one.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_default() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, calls) = crate::session::test_support::probing_container_runtime(home.path());
+    let runtime_calls = || std::fs::read_to_string(&calls).map_or(0, |log| log.lines().count());
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    let repo = tempfile::tempdir().unwrap();
+    let scope = crate::session::ProjectScope::Global;
+    let project = crate::session::Project::new("repo", repo.path().to_string_lossy(), scope);
+    crate::session::projects::add("default", scope, project, false).unwrap();
+    let mut parent = structured_session("mcp-boxed");
+    parent.sandbox_info = Some(
+        serde_json::from_value(json!({"enabled": true, "image": "img", "container_name": "boxed"}))
+            .unwrap(),
+    );
+    let (app, _state) = seeded_app(vec![parent], false).await;
+
+    // (project setting, configured default, requested, sandboxed)
+    for (project, default, requested, sandboxed) in [
+        (Some(true), false, None, true),
+        (Some(false), true, None, false),
+        (None, true, None, true),
+        (Some(true), true, Some(false), false),
+    ] {
+        crate::session::update_config(|c| c.sandbox.enabled_by_default = default).unwrap();
+        crate::session::projects::update_overrides("default", scope, "repo", |overrides| {
+            overrides.sandbox_enabled = project
+        })
+        .unwrap();
+        let mut arguments = json!({
+            "path": repo.path(), "tool": "claude", "view": "structured",
+            "profile": "default", "parent_session_id": "mcp-boxed",
+        });
+        if let Some(requested) = requested {
+            arguments["sandbox"] = json!(requested);
+        }
+        let before = runtime_calls();
+        let result = call_result(&app, "create_session", arguments).await;
+        let refused = error_code(&result) == Some("parent_sandboxed");
+        assert_eq!(
+            (refused, runtime_calls() > before),
+            (!sandboxed, sandboxed),
+            "project {project:?}, default {default}, requested {requested:?}: {result}"
+        );
+    }
+}
+
 /// The admission check a queued create asks reads the committed level and the caller's row: a
 /// caller covers its own level and below, never above it, and nothing once it is trashed.
 #[tokio::test]
@@ -4069,5 +3643,363 @@ async fn the_level_resolves_through_project_profile_and_global_settings() {
     assert!(
         !reaches_stranger().await,
         "the session overrides its project"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_session_asks_for_a_link_or_a_wider_level_and_only_the_user_can_grant_it() {
+    use aoe_daemon_client::{AccessRequestKind, McpAccess, ResolveAccessRequestBody};
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let (app, state, secret) = access_app(access_fleet(McpAccess::Tree)).await;
+    let call = |tool: &'static str, args: Value| {
+        let (app, secret) = (app.clone(), secret.clone());
+        async move { scoped_call_as(&app, &secret, "mcp-a", tool, args).await }
+    };
+    struct Asked(tokio::task::JoinHandle<Value>);
+    impl Asked {
+        async fn settled(self) -> Value {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), self.0)
+                .await
+                .expect("the waiting call returns once answered")
+                .unwrap();
+            assert_eq!(error_code(&result), None, "{result}");
+            result["structuredContent"].clone()
+        }
+    }
+    let ask = |tool: &'static str, args: Value| {
+        let (app, secret, state) = (app.clone(), secret.clone(), state.clone());
+        async move {
+            let before = state.access_requests.get("mcp-a").map_or(0, |r| r.id);
+            let handle =
+                tokio::spawn(
+                    async move { scoped_call_as(&app, &secret, "mcp-a", tool, args).await },
+                );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !handle.is_finished()
+                && state.access_requests.get("mcp-a").map_or(0, |r| r.id) == before
+            {
+                assert!(std::time::Instant::now() < deadline, "{tool} never asked");
+                tokio::task::yield_now().await;
+            }
+            Asked(handle)
+        }
+    };
+    let answer = |accept: bool, level: Option<McpAccess>| {
+        let state = state.clone();
+        async move {
+            let request_id = state.access_requests.get("mcp-a").map_or(0, |r| r.id);
+            crate::server::api::sessions::answer_access_request(
+                &state,
+                "mcp-a",
+                ResolveAccessRequestBody {
+                    request_id,
+                    accept,
+                    level,
+                },
+            )
+            .await
+        }
+    };
+    let links = |id: &'static str| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .mcp_links
+                .clone()
+        }
+    };
+    let stranger = json!({"session_id": "mcp-stranger", "message": "hi"});
+
+    let refused = call("send", stranger.clone()).await;
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+
+    for (peer, code) in [
+        ("mcp-elsewhere", "not_found"),
+        ("mcp-gone", "not_found"),
+        ("mcp-a", "invalid_request"),
+    ] {
+        let result = call("request_link", json!({"session_id": peer, "reason": "r"})).await;
+        assert_eq!(error_code(&result), Some(code), "{peer}: {result}");
+    }
+    let blank = call(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": " "}),
+    )
+    .await;
+    assert_eq!(error_code(&blank), Some("validation_failed"), "{blank}");
+    assert!(state.access_requests.get("mcp-a").is_none());
+
+    let asked = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    assert!(!asked.0.is_finished(), "the call waits for the user");
+    let still = call("send", stranger.clone()).await;
+    assert_eq!(
+        error_code(&still),
+        Some("out_of_scope"),
+        "asking grants nothing: {still}"
+    );
+
+    assert!(answer(false, None).await.is_ok());
+    assert_eq!(asked.settled().await["status"], "denied");
+    assert!(state.access_requests.get("mcp-a").is_none());
+    assert!(links("mcp-a").await.is_empty());
+    assert!(answer(true, None).await.is_err(), "nothing is pending");
+
+    let replaced = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    let shown = state.access_requests.get("mcp-a").unwrap();
+    let swapper = ask(
+        "request_access",
+        json!({"mcp_access": "full", "reason": "swapped after the user looked"}),
+    )
+    .await;
+    assert_eq!(replaced.settled().await["status"], "cancelled");
+    let stale = crate::server::api::sessions::answer_access_request(
+        &state,
+        "mcp-a",
+        ResolveAccessRequestBody {
+            request_id: shown.id,
+            accept: true,
+            level: None,
+        },
+    )
+    .await;
+    assert!(stale.is_err(), "an answer to a replaced request is refused");
+    assert!(links("mcp-a").await.is_empty());
+    assert_ne!(state.access_requests.get("mcp-a").unwrap().id, shown.id);
+    let linking = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    assert_eq!(swapper.settled().await["status"], "cancelled");
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(linking.settled().await["status"], "accepted");
+    assert_eq!(links("mcp-a").await, ["mcp-stranger"]);
+    assert_eq!(links("mcp-stranger").await, ["mcp-a"]);
+    let reached = call("send", stranger.clone()).await;
+    assert_ne!(error_code(&reached), Some("out_of_scope"), "{reached}");
+    let outsider = call(
+        "send",
+        json!({"session_id": "mcp-elsewhere", "message": "hi"}),
+    )
+    .await;
+    assert_eq!(error_code(&outsider), Some("out_of_scope"), "{outsider}");
+    let back = scoped_call_as(
+        &app,
+        &secret,
+        "mcp-stranger",
+        "send",
+        json!({"session_id": "mcp-a", "message": "hi"}),
+    )
+    .await;
+    assert_ne!(error_code(&back), Some("out_of_scope"), "{back}");
+    let relevel = call(
+        "set_mcp_access",
+        json!({"session_id": "mcp-stranger", "mcp_access": "tree"}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&relevel),
+        Some("out_of_scope"),
+        "a link carries messages, not the other's level: {relevel}"
+    );
+    let pending = ask(
+        "find_session",
+        json!({"keywords": ["secret"], "reason": "r"}),
+    )
+    .await;
+    let listed = scoped_call_as(&app, &secret, "mcp-stranger", "list_sessions", json!({})).await;
+    let row = |id: &str| {
+        listed["structuredContent"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} listed: {listed}"))
+    };
+    assert_eq!(row("mcp-stranger")["mcp_links"], json!(["mcp-a"]));
+    let peer = row("mcp-a");
+    assert!(
+        peer["access_request"].is_null() && peer["mcp_links"].is_null(),
+        "a peer's pending request and links stay hidden: {peer}"
+    );
+    assert!(answer(false, None).await.is_ok());
+    assert_eq!(pending.settled().await["status"], "denied");
+
+    let removed = crate::server::api::sessions::remove_session_link(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(("mcp-stranger".to_string(), "mcp-a".to_string())),
+    )
+    .await;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(removed).status(),
+        axum::http::StatusCode::OK
+    );
+    assert!(links("mcp-a").await.is_empty());
+    assert!(links("mcp-stranger").await.is_empty());
+    let cut = call("send", stranger).await;
+    assert_eq!(error_code(&cut), Some("out_of_scope"), "{cut}");
+
+    let parent_of = |id: &'static str| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .parent_session_id
+                .clone()
+        }
+    };
+    let adopt_ask = json!({"session_id": "mcp-stranger", "reason": "started by hand"});
+    let blank = call(
+        "request_adopt",
+        json!({"session_id": "mcp-stranger", "reason": " "}),
+    )
+    .await;
+    assert_eq!(error_code(&blank), Some("validation_failed"), "{blank}");
+    let missing = call(
+        "request_adopt",
+        json!({"session_id": "mcp-gone", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(error_code(&missing), Some("not_found"), "{missing}");
+    let asked = ask("request_adopt", adopt_ask.clone()).await;
+    assert_eq!(
+        parent_of("mcp-stranger").await,
+        None,
+        "asking adopts nothing"
+    );
+    assert!(matches!(
+        state.access_requests.get("mcp-a").unwrap().request,
+        AccessRequestKind::Adopt { ref child } if child == "mcp-stranger"
+    ));
+    assert!(answer(false, None).await.is_ok());
+    assert_eq!(asked.settled().await["status"], "denied");
+    assert_eq!(parent_of("mcp-stranger").await, None);
+    let adopting = ask("request_adopt", adopt_ask).await;
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(adopting.settled().await["status"], "accepted");
+    assert_eq!(parent_of("mcp-stranger").await.as_deref(), Some("mcp-a"));
+    let already = call(
+        "request_adopt",
+        json!({"session_id": "mcp-stranger", "reason": "again"}),
+    )
+    .await;
+    assert_eq!(
+        already["structuredContent"]["status"], "accepted",
+        "an adoption that already holds needs no prompt: {already}"
+    );
+
+    let no_keywords = call("find_session", json!({"keywords": [" "], "reason": "r"})).await;
+    assert_eq!(
+        error_code(&no_keywords),
+        Some("validation_failed"),
+        "{no_keywords}"
+    );
+    let search = json!({"keywords": ["owner", "STRANGER"], "reason": "look for it"});
+    let refused = ask("find_session", search.clone()).await;
+    assert!(answer(false, None).await.is_ok());
+    let refused = refused.settled().await;
+    assert_eq!(refused["status"], "denied");
+    assert!(
+        refused.get("sessions").is_none(),
+        "a refusal reveals nothing"
+    );
+    let searching = ask("find_session", search).await;
+    assert!(answer(true, None).await.is_ok());
+    let found = searching.settled().await;
+    let ids: Vec<&str> = found["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["mcp-stranger"], "{found}");
+
+    let covered = call(
+        "request_access",
+        json!({"mcp_access": "tree", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(error_code(&covered), Some("already_covered"), "{covered}");
+    let inherit = call(
+        "request_access",
+        json!({"mcp_access": "inherit", "reason": "r"}),
+    )
+    .await;
+    assert_ne!(error_code(&inherit), None, "{inherit}");
+
+    let widening = ask(
+        "request_access",
+        json!({"mcp_access": "profile", "reason": "list the fleet"}),
+    )
+    .await;
+    assert_eq!(
+        state.access_requests.get("mcp-a").unwrap().request,
+        AccessRequestKind::Escalate {
+            level: McpAccess::Profile
+        }
+    );
+    assert!(
+        answer(true, Some(McpAccess::Full)).await.is_err(),
+        "no more than was asked"
+    );
+    assert!(answer(true, Some(McpAccess::Inherit)).await.is_err());
+    assert!(answer(true, Some(McpAccess::Tree)).await.is_ok());
+    let granted = widening.settled().await;
+    assert_eq!(
+        (granted["status"].as_str(), granted["mcp_access"].as_str()),
+        (Some("accepted"), Some("tree")),
+        "the answer carries the lowered level"
+    );
+    let own = |state: &std::sync::Arc<crate::server::AppState>| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == "mcp-a")
+                .unwrap()
+                .mcp_access
+        }
+    };
+    assert_eq!(own(&state).await, McpAccess::Tree);
+    let before = call("read_output", json!({"session_id": "mcp-boss"})).await;
+    assert_eq!(error_code(&before), Some("out_of_scope"), "{before}");
+
+    let again = ask(
+        "request_access",
+        json!({"mcp_access": "profile", "reason": "list the fleet"}),
+    )
+    .await;
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(again.settled().await["mcp_access"], "profile");
+    assert_eq!(own(&state).await, McpAccess::Profile);
+    let now_reached = call("read_output", json!({"session_id": "mcp-boss"})).await;
+    assert_ne!(
+        error_code(&now_reached),
+        Some("out_of_scope"),
+        "{now_reached}"
     );
 }

@@ -1,7 +1,6 @@
 //! Bringing the server up: auth mode, fd limits, the listener, and the
 //! background loops it owns.
 
-use crate::cli::serve::AuthMode;
 use crate::file_watch::FileWatchService;
 use crate::server::push::{PushState, STATUS_CHANNEL_CAPACITY};
 use crate::server::rate_limit::RateLimiter;
@@ -21,6 +20,7 @@ use super::access::{
 };
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
+use super::exposure_auth::AuthMode;
 use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
@@ -420,11 +420,8 @@ pub(crate) async fn resolve_auth_mode(
 /// Refuse to bind when the requested [`AuthMode`] has no live gate.
 ///
 /// Each mode names one thing that must exist: `token` a URL token,
-/// `passphrase` the login wall. `none` is the only mode allowed to have
-/// neither, and the CLI already confines it to a loopback bind or an
-/// explicit `--behind-proxy`. Asking for a stronger mode must never
-/// resolve to a weaker one than the default, so an unwired gate is a
-/// startup failure rather than a warning over an open port. See #3843.
+/// `passphrase` the login wall. Exposure policy has already validated `none`.
+/// An unwired requested gate fails startup rather than opening a port. See #3843.
 fn check_auth_gate(
     auth_mode: AuthMode,
     token_gate: bool,
@@ -441,7 +438,7 @@ fn check_auth_gate(
     anyhow::bail!(
         "--auth={} was requested but its gate did not come up; refusing to serve \
          unauthenticated. Use --auth=none if an unauthenticated port is intended.",
-        auth_mode.as_cli_str()
+        auth_mode.as_str()
     )
 }
 
@@ -604,8 +601,11 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon.
-    let file_watch = FileWatchService::new().unwrap_or_else(|e| {
+    // Single live `FileWatchService` per daemon. The token is the one
+    // `state.shutdown.cancel()` fires, created here so the dispatcher can
+    // watch it before `SessionService` exists.
+    let shutdown = CancellationToken::new();
+    let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
             error = %e,
@@ -668,10 +668,10 @@ pub(crate) async fn start_server(
     }
 
     let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote || tailnet {
+        if remote {
             Duration::from_secs(4 * 60 * 60) // 4 hours
         } else {
-            Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
+            Duration::from_secs(24 * 60 * 60) // 24 hours
         }
     });
     let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
@@ -814,6 +814,7 @@ pub(crate) async fn start_server(
             event_store: acp_event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        shutdown,
     ));
     // Before any producer of a hold (plugin workers, the reconcilers) can run.
     let login_notices = session_service.sandbox_login.subscribe();
@@ -827,26 +828,38 @@ pub(crate) async fn start_server(
     } else {
         match crate::session::get_app_dir() {
             Ok(app_dir) => {
-                // Session RPCs need the automation-policy ledger; if it cannot
-                // open, workers still run but session RPCs answer
-                // service_unavailable (fail closed on limits, not open).
-                let session_rpc = match crate::plugin::automation_policy::AutomationPolicy::open(
-                    &app_dir.join("plugin_events.db"),
-                ) {
-                    Ok(policy) => Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
-                        session_service: Arc::clone(&session_service),
-                        policy: Arc::new(policy),
-                        profile: profile.to_string(),
-                        cityhall_mode,
-                    })),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "plugin.host",
-                            "plugin session RPCs disabled: automation policy store failed: {e:#}"
-                        );
-                        None
-                    }
-                };
+                // Session RPCs need the automation-policy ledger and the message key
+                // store; if either cannot open, workers still run but session RPCs
+                // answer service_unavailable (fail closed on limits, not open).
+                let plugin_db = app_dir.join("plugin_events.db");
+                let session_rpc: Option<Arc<dyn crate::plugin::session_rpc::SessionRpc>> =
+                    match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
+                        .context("automation policy store")
+                        .and_then(|policy| {
+                            Ok((
+                                policy,
+                                crate::plugin::message_keys::MessageKeys::open(&plugin_db)
+                                    .context("message key store")?,
+                            ))
+                        }) {
+                        Ok((policy, message_keys)) => Some(Arc::new(
+                            crate::server::plugin_session_api::SessionRpcDeps {
+                                session_service: Arc::clone(&session_service),
+                                policy: Arc::new(policy),
+                                message_keys,
+                                profile: profile.to_string(),
+                                cityhall_mode,
+                                acp_events_tx: acp_events_tx.clone(),
+                            },
+                        )),
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "plugin.host",
+                                "plugin session RPCs disabled: {e:#}"
+                            );
+                            None
+                        }
+                    };
                 match crate::plugin::host::PluginHost::new(
                     &app_dir,
                     profile,
@@ -888,11 +901,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
@@ -1183,6 +1191,7 @@ pub(crate) async fn start_server(
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -1210,6 +1219,8 @@ pub(crate) async fn start_server(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -1301,6 +1312,7 @@ pub(crate) async fn start_server(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,
@@ -1447,6 +1459,19 @@ pub(crate) async fn start_server(
             maintenance_loop(maintenance_state, sandbox_health_tx).await;
         });
 
+    // Per-call-site counts of event-store reads, logged once a minute. Diagnostic only.
+    let read_stats_shutdown = state.shutdown.clone();
+    state
+        .runtime
+        .work
+        .spawn("server.event_store_read_stats", async move {
+            crate::acp::event_store::read_stats::report_every(
+                std::time::Duration::from_secs(60),
+                read_stats_shutdown,
+            )
+            .await;
+        });
+
     // File-watch wire-up: register the initial per-profile subscriptions
     // BEFORE the server starts serving requests so cold-start writes do not
     // rely solely on the 2s polling fallback. Per-profile subscribe errors
@@ -1489,6 +1514,7 @@ pub(crate) async fn start_server(
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
+    super::plugin_push::spawn_consumer(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;
@@ -1559,15 +1585,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        state.runtime.work.spawn(
-            "server.token_rotation",
-            remote_rotation_loop(
-                state.token_manager.clone(),
-                state.push.clone(),
-                state.shutdown.clone(),
-                remote_serve_url,
-            ),
-        );
+        if remote {
+            state.runtime.work.spawn(
+                "server.token_rotation",
+                remote_rotation_loop(
+                    state.token_manager.clone(),
+                    state.push.clone(),
+                    state.shutdown.clone(),
+                    remote_serve_url,
+                ),
+            );
+        }
     } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
@@ -2196,6 +2224,12 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());
@@ -2721,6 +2755,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                client: None,
             })
             .await
             .unwrap();

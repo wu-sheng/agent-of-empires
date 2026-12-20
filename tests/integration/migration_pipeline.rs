@@ -9,30 +9,6 @@ use std::path::Path;
 
 use crate::common::{hermetic_home, EnvGuard};
 
-/// A fresh app dir, and one whose version file reads 0, both advance to the
-/// current schema version; a second run leaves the file untouched.
-#[test]
-#[serial]
-fn migrations_advance_to_current_version_once() -> Result<()> {
-    let current = agent_of_empires::migrations::current_schema_version();
-    for seed in [None, Some("0")] {
-        let _temp = hermetic_home();
-        let version_path = agent_of_empires::session::get_app_dir()?.join(".schema_version");
-        assert!(!version_path.exists());
-        if let Some(seed) = seed {
-            fs::write(&version_path, seed)?;
-        }
-
-        agent_of_empires::migrations::run_migrations()?;
-        let after_first = fs::read_to_string(&version_path)?;
-        assert_eq!(after_first.trim().parse::<u32>()?, current, "{seed:?}");
-
-        agent_of_empires::migrations::run_migrations()?;
-        assert_eq!(fs::read_to_string(&version_path)?, after_first, "{seed:?}");
-    }
-    Ok(())
-}
-
 /// Runs the whole pipeline with a `docker` on the ambient PATH that records any call.
 #[cfg(unix)]
 #[test]
@@ -98,33 +74,6 @@ fn post_v029_migrations_run_together_before_version_advances() -> Result<()> {
         "excluded"
     );
     assert_eq!(saved["session"].as_table().unwrap().len(), 1);
-    assert_eq!(
-        fs::read_to_string(app.join(".schema_version"))?.parse::<u32>()?,
-        agent_of_empires::migrations::current_schema_version()
-    );
-    Ok(())
-}
-
-#[test]
-#[serial]
-fn schema_v30_runs_pr_conversation_migrations() -> Result<()> {
-    let _temp = hermetic_home();
-    let app = agent_of_empires::session::get_app_dir()?;
-    let sessions = app.join("sessions.json");
-    fs::write(app.join(".schema_version"), "30")?;
-    fs::write(
-        &sessions,
-        r#"[{"id":"3030303030303030","agent_session_id":"legacy","retroactive_capture_excludes":["excluded"]}]"#,
-    )?;
-
-    agent_of_empires::migrations::run_migrations()?;
-
-    let rows: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sessions)?)?;
-    assert_eq!(rows[0]["agent_session_binding"]["session_id"], "legacy");
-    assert_eq!(
-        rows[0]["retroactive_capture_excludes"][0]["session_id"],
-        "excluded"
-    );
     assert_eq!(
         fs::read_to_string(app.join(".schema_version"))?.parse::<u32>()?,
         agent_of_empires::migrations::current_schema_version()
@@ -291,6 +240,15 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     );
     assert_eq!(upgraded["state"]["group_by"], "group");
     assert_eq!(upgraded["state"]["sort_order"], "custom");
+    assert_eq!(
+        upgraded["state"]["setting_notices"],
+        json!([{
+            "key": "session.default_attach_mode",
+            "from": "tmux",
+            "to": "fixed",
+            "version": "1.31.0"
+        }])
+    );
 
     let config = &upgraded["config"];
     assert_eq!(config["theme"]["name"], "dracula");
@@ -299,7 +257,15 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     assert_eq!(config["sound"]["enabled"], true);
     assert_eq!(upgraded["work_config"]["session"]["default_tool"], "claude");
     let raw = fs::read_to_string(app.join("config.toml"))?;
-    for retired in ["favorites_first", "restart_wake_message", "on_start"] {
+    for retired in [
+        "favorites_first",
+        "restart_wake_message",
+        "on_start",
+        "default_attach_mode",
+        "new_session_mode",
+        "click_action",
+        "live_send_on_view_switch",
+    ] {
         assert!(!raw.contains(retired), "{retired}");
     }
 

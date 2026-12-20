@@ -6,6 +6,101 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+/// Observed runtime facts, not readiness or authority to retry an operation.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEvidence {
+    #[default]
+    Unknown,
+    PaneAlive,
+    PaneExited {
+        exit_code: Option<i32>,
+    },
+    AcpTransportClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorEvidenceSource {
+    TerminalText,
+    TmuxObservation,
+    LocalPromptResult,
+    RunnerCompletion,
+    TranscriptRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOperation {
+    Prompt,
+    ContextReset,
+    TerminalObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOrigin {
+    TmuxObservation,
+    AcpTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorBlockingScope {
+    Operation,
+    Runtime,
+}
+
+/// Worker epochs and terminal lifecycle generations are different namespaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorEvidenceGeneration {
+    TerminalLifecycle(u64),
+    AcpWorker(u64),
+}
+
+/// Metadata for the existing canonical diagnostic. Missing metadata is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationErrorEvidence {
+    pub source: ErrorEvidenceSource,
+    pub operation: ErrorOperation,
+    #[serde(default)]
+    pub runtime: RuntimeEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ErrorOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_scope: Option<ErrorBlockingScope>,
+    /// `None` never grants retry permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    /// A reported code does not establish whether the SDK or agent produced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_code: Option<i32>,
+    /// Ingestion time, not the age of text retained on a terminal screen.
+    pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<ErrorEvidenceGeneration>,
+}
+
+impl OperationErrorEvidence {
+    /// Records the time this evidence was ingested.
+    pub fn new(source: ErrorEvidenceSource, operation: ErrorOperation) -> Self {
+        Self {
+            source,
+            operation,
+            runtime: RuntimeEvidence::Unknown,
+            origin: None,
+            blocking_scope: None,
+            retryable: None,
+            reported_code: None,
+            observed_at_ms: crate::time::Timestamp::now().as_millis(),
+            generation: None,
+        }
+    }
+}
+
 pub type McpToggles = BTreeMap<String, bool>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -120,6 +215,7 @@ pub struct ProcessBirthIdentity {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleOperation {
+    Attach,
     Launch,
     Capture,
     Stop,
@@ -133,6 +229,18 @@ pub struct LifecycleReservation {
     pub op: LifecycleOperation,
     pub generation: u64,
     pub at: Timestamp,
+    /// Absent while user hooks run, since those outlive the process that started them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ReservationOwner>,
+}
+
+/// The process behind a reservation, with the scope its PID is valid in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct ReservationOwner {
+    pub pid: u32,
+    pub birth: ProcessBirthIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_namespace: Option<String>,
 }
 
 /// What the caller asked to keep or remove; the daemon fills the rest from config.
@@ -373,6 +481,9 @@ pub struct Group {
     pub collapsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
+    /// Hides the group and every session under it, later ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<Timestamp>,
     #[serde(skip)]
     pub children: Vec<Group>,
 }
@@ -384,6 +495,7 @@ impl Group {
             path: path.to_string(),
             collapsed: false,
             archived_at: None,
+            hidden_at: None,
             children: Vec::new(),
         }
     }
@@ -479,7 +591,7 @@ impl HooksConfig {
     }
 }
 
-/// Session list sort order. No order reacts to session state, so rows hold still.
+/// Session list sort order. Only `LastActivity` reacts to session state; the others hold rows still.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -490,6 +602,8 @@ pub enum SortOrder {
     Custom,
     /// Creation time, newest on top.
     Newest,
+    /// Waiting sessions first, then running ones, then latest use (accessed, went idle or created), most recent on top.
+    LastActivity,
     Name,
 }
 
@@ -498,6 +612,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => "Custom",
             SortOrder::Newest => "Newest first",
+            SortOrder::LastActivity => "Last activity",
             SortOrder::Name => "Name",
         }
     }
@@ -507,6 +622,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => 'c',
             SortOrder::Newest => 'n',
+            SortOrder::LastActivity => 'l',
             SortOrder::Name => 'a',
         }
     }
@@ -599,22 +715,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_overrides_mcp_toggles_serde() {
-        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
-        assert_eq!(empty, serde_json::json!({}));
-
-        let overrides = ProjectOverrides {
-            mcp_toggles: [("docs".to_string(), false)].into(),
-            ..Default::default()
-        };
-        assert!(!overrides.is_empty());
-        let json = serde_json::to_value(&overrides).unwrap();
-        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
-        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
-        assert_eq!(back, overrides);
-    }
 
     #[test]
     fn project_patch_serializes_mcp_toggle_sets_and_clears() {

@@ -7,15 +7,11 @@ use std::collections::HashSet;
 
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
-    RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse, UpdateArchiveBody,
-    UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
-};
-use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_unique, rekey_tmux, rekey_warning, worktree_edit_gate,
-    WorktreeChange,
+    RuntimeContents, RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse,
+    UpdateArchiveBody, UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::{
-    acquire_session_identity_lock, GroupTree, Instance, ResumeIntent, StartOutcome, Status, Storage,
+    is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome, Status, Storage,
 };
 
 #[derive(Subcommand)]
@@ -92,6 +88,14 @@ pub enum SessionCommands {
 
     /// Unpin a session
     Unpin(SessionIdArgs),
+
+    /// Hide a session: move it to the Hidden section of the session list. It keeps
+    /// running, notifying and taking sends, and using it does not unhide it. Hiding
+    /// clears the pin; pinning clears the session's own hide, not its group's.
+    Hide(SessionIdArgs),
+
+    /// Unhide a session. One in a hidden group stays hidden until the group is unhidden.
+    Unhide(SessionIdArgs),
 
     /// Archive a session: move it to the Archived section and tear down its
     /// tmux sessions. Worktree, branch, container preserved. `--no-kill`
@@ -416,6 +420,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
         SessionCommands::Unsnooze(args) => unsnooze_session(profile, args).await,
         SessionCommands::Pin(args) => set_pin(profile, args, true).await,
         SessionCommands::Unpin(args) => set_pin(profile, args, false).await,
+        SessionCommands::Hide(args) => set_hidden(profile, &args.identifier, true).await,
+        SessionCommands::Unhide(args) => set_hidden(profile, &args.identifier, false).await,
         SessionCommands::Archive(args) => archive_session(profile, args).await,
         SessionCommands::Unarchive(args) => unarchive_session(profile, args).await,
         SessionCommands::Restore(args) => restore_session(profile, args).await,
@@ -428,9 +434,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
 }
 
 async fn set_pin(profile: &str, args: SessionIdArgs, pinned: bool) -> Result<()> {
-    use crate::acp::client::{
-        daemon_manager::require_local_read_daemon, discovery::discover_env, HttpClient,
-    };
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
     use crate::daemon::{
         DaemonClientError, RuntimeHealth, UpdatePinBody, RUNTIME_PROTOCOL_VERSION,
     };
@@ -516,6 +521,18 @@ async fn set_archived(
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
         .map_err(refusal)?;
+    println!("{verb}: {}", super::terminal_text(&row.title));
+    Ok(())
+}
+
+async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()> {
+    let mutation = SessionMutation::Hidden(UpdateHiddenBody { hidden });
+    let (daemon, info, row) = daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    daemon
+        .mutate_session(&row.id, &mutation, &info.epoch)
+        .await
+        .map_err(refusal)?;
+    let verb = if hidden { "Hidden" } else { "Unhidden" };
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }
@@ -717,56 +734,113 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
 }
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
+    use crate::daemon::{StartSessionBody, TerminalSize, TerminalStartOutcome};
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "start")?;
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-
-    let _ = working.start_with_size_opts(crate::terminal::get_size(), false)?;
-
-    let file_watch = crate::file_watch::FileWatchService::noop();
-    crate::session::sync::capture_launched_session_id_blocking(
-        &mut working,
-        &file_watch,
-        crate::session::sync::CLI_SESSION_ID_CAPTURE_TIMEOUT,
-        true,
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
     );
-
-    let title = working.title.clone();
-    let id = working.id.clone();
-
-    let _merge_lock = storage
-        .acquire_instance_lifecycle_lock(&id)
-        .context("failed to acquire instance start merge lock")?;
-    let landed = storage.update(|instances, _groups| {
-        if let Some(stored) = instances.iter_mut().find(|i| i.id == id) {
-            stored.merge_post_start(&working);
-            Ok(true)
+    let endpoint = require_config_daemon()
+        .await
+        .map_err(|error| sanitize_start_error(error.into()))?;
+    let local = endpoint.unix_path().is_some();
+    let client = HttpClient::new(endpoint).map_err(|error| sanitize_start_error(error.into()))?;
+    let daemon = client
+        .daemon_client()
+        .await
+        .map_err(|error| sanitize_start_error(error.into()))?;
+    let (daemon, info, row) =
+        row_from_snapshot(daemon, Some(profile), pick_by_identifier(&args.identifier))
+            .await
+            .map_err(sanitize_start_error)?;
+    bail_if_structured(row.view == crate::daemon::View::Structured, "start")?;
+    anyhow::ensure!(
+        info.cli_terminal_start,
+        "Daemon does not support CLI Terminal start; upgrade it if needed, then run `aoe serve --restart` on the Daemon host, or restart its foreground process or service"
+    );
+    if local {
+        verify_terminal_socket(info.tmux_socket.as_deref(), "started")?;
+    }
+    let size = crate::terminal::get_size().and_then(|(cols, rows)| {
+        Some(TerminalSize {
+            cols: std::num::NonZeroU16::new(cols)?,
+            rows: std::num::NonZeroU16::new(rows)?,
+        })
+    });
+    let receipt = daemon
+        .start_terminal_session(&row.id, StartSessionBody { size }, row.profile, &info.epoch)
+        .await
+        .map_err(|error| start_refusal(error, &row.id))?;
+    let title = super::terminal_text(&row.title);
+    println!("✓ Started session: {title}");
+    if let TerminalStartOutcome::AssociationReplaced {
+        prior_session_id,
+        after_failed_resume,
+    } = receipt.outcome
+    {
+        let reason = if after_failed_resume {
+            " after a failed resume"
         } else {
-            tracing::warn!(
-                target: "session.cli",
-                session_id = %id,
-                "session row removed by peer between phase 1 and phase 3 of start; tmux session is now orphan"
-            );
-            Ok(false)
-        }
-    })?;
-    if !landed {
-        bail!(
-            "Session {} was removed by another process before start could land; tmux session is now orphan",
-            title
+            ""
+        };
+        println!(
+            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            super::terminal_text(&prior_session_id),
         );
     }
-
-    println!("✓ Started session: {}", title);
     Ok(())
 }
 
+fn sanitize_start_error(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{}", super::terminal_text(&format!("{error:#}")))
+}
+
+fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
+    match error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        } => anyhow::anyhow!("The selected Terminal session changed; nothing was started"),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
+            ..
+        } => refusal(error),
+        DaemonClientError::Status { status, .. }
+            if status.is_server_error()
+                || status.is_redirection()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT =>
+        {
+            unknown_start_outcome(error, id)
+        }
+        DaemonClientError::Transport
+        | DaemonClientError::UnixTransport
+        | DaemonClientError::Timeout
+        | DaemonClientError::InvalidMutationReceipt
+        | DaemonClientError::AuthenticatedDecode
+        | DaemonClientError::Decode(_)
+        | DaemonClientError::ResponseTooLarge { .. } => unknown_start_outcome(error, id),
+        error => refusal(error),
+    }
+}
+
+fn unknown_start_outcome(error: DaemonClientError, id: &str) -> anyhow::Error {
+    sanitize_start_error(anyhow::Error::new(error)).context(format!(
+        "Start outcome unconfirmed for session '{}'; pass its ID to `aoe session show` with the same Daemon and profile before retrying",
+        super::terminal_text(id),
+    ))
+}
+
 fn bail_if_acp(inst: &crate::session::Instance, verb: &str) -> Result<()> {
-    if inst.is_structured() {
+    bail_if_structured(inst.is_structured(), verb)
+}
+
+fn bail_if_structured(structured: bool, verb: &str) -> Result<()> {
+    if structured {
         bail!(
             "structured view sessions are managed by `aoe serve`; \
              cannot `aoe session {verb}` from the CLI.\n\
@@ -1037,7 +1111,8 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
 }
 
 async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    use crate::acp::client::{daemon_manager::require_config_daemon, HttpClient};
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
     use crate::daemon::{StopTerminalBody, StopTerminalOutcome};
 
     anyhow::ensure!(
@@ -1060,24 +1135,12 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         row.view == crate::daemon::View::Terminal,
         "`aoe session stop` only stops Terminal sessions; use `aoe acp stop` for Structured sessions"
     );
+    anyhow::ensure!(
+        info.cli_terminal_stop,
+        "Daemon does not support CLI Terminal stop; upgrade the Daemon"
+    );
     if local {
-        let socket = info
-            .tmux_socket
-            .as_deref()
-            .context("The Daemon's tmux socket is unknown")?;
-        let expected = std::path::Path::new(socket);
-        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
-            local == expected
-                || local.canonicalize().is_ok_and(|local| {
-                    expected
-                        .canonicalize()
-                        .is_ok_and(|expected| local == expected)
-                })
-        });
-        anyhow::ensure!(
-            matches,
-            "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
-        );
+        verify_terminal_socket(info.tmux_socket.as_deref(), "stopped")?;
     }
     let result = daemon
         .stop_terminal_session(
@@ -1107,6 +1170,23 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         }
         StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
+    Ok(())
+}
+
+fn verify_terminal_socket(socket: Option<&str>, action: &str) -> Result<()> {
+    let expected = std::path::Path::new(socket.context("The Daemon's tmux socket is unknown")?);
+    let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+        local == expected
+            || local.canonicalize().is_ok_and(|local| {
+                expected
+                    .canonicalize()
+                    .is_ok_and(|expected| local == expected)
+            })
+    });
+    anyhow::ensure!(
+        matches,
+        "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was {action}"
+    );
     Ok(())
 }
 
@@ -1142,7 +1222,8 @@ pub(super) async fn daemon_row<R>(
     profile: Option<&str>,
     pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
 ) -> Result<(DaemonClient, RuntimeInfo, R)> {
-    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
+    let client =
+        crate::acp::client::HttpClient::new(crate::cli::daemon_start::require_daemon().await?)?;
     row_from_snapshot(client.daemon_client().await?, profile, pick).await
 }
 
@@ -1289,7 +1370,12 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             let title = inst.title.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let result = inst.restart_with_size(size);
-                if result.is_ok() {
+                if matches!(
+                    result,
+                    Ok(StartOutcome::Fresh
+                        | StartOutcome::Resumed
+                        | StartOutcome::FreshAfterFailedResume { .. })
+                ) {
                     let file_watch = crate::file_watch::FileWatchService::noop();
                     crate::session::sync::capture_launched_session_id_blocking(
                         &mut inst,
@@ -1327,7 +1413,9 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             }
         }
         let id = inst_opt.as_ref().map(|i| i.id.clone()).unwrap_or_default();
-        if let Some(inst) = inst_opt {
+        if let Some(inst) =
+            inst_opt.filter(|_| !matches!(&result, Ok(StartOutcome::Indeterminate { .. })))
+        {
             restarted.push(inst);
         }
         match result {
@@ -1335,6 +1423,9 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                 title,
                 format!("resume failed for sid {sid}; preserved for explicit retry"),
             )),
+            Ok(StartOutcome::Indeterminate { cause }) => {
+                failed.push((title, cause.message().to_owned()))
+            }
             Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
                 fresh_after_failed_resume.push((title.clone(), sid));
                 succeeded.push((id, title));
@@ -1444,11 +1535,17 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let mut working = inst.clone();
     working.source_profile = profile.to_string();
 
-    let outcome = working.restart_with_resume_policy(
+    let resume_result = match working.restart_with_retry_notice(
         crate::terminal::get_size(),
         false,
         crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
-    )?;
+        || eprintln!("Restart finalization is pending. Retrying…"),
+    )? {
+        StartOutcome::Indeterminate { cause } => bail!("{}", cause.message()),
+        StartOutcome::ResumeFailed { sid } => Err(sid),
+        StartOutcome::FreshAfterFailedResume { sid } => Ok(Some(sid)),
+        StartOutcome::Resumed | StartOutcome::Fresh => Ok(None),
+    };
     let title = working.title.clone();
     let session_id = working.id.clone();
 
@@ -1483,19 +1580,13 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         );
     }
 
-    match outcome {
-        StartOutcome::ResumeFailed { sid } => {
-            bail!("Resume failed for sid {sid}; preserved for explicit retry");
-        }
-        StartOutcome::FreshAfterFailedResume { sid } => {
-            println!(
-                "Restarted session: {} (started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history)",
-                title, sid
-            );
-        }
-        StartOutcome::Resumed | StartOutcome::Fresh => {
-            println!("✓ Restarted session: {}", title);
-        }
+    match resume_result {
+        Err(sid) => bail!("Resume failed for sid {sid}; preserved for explicit retry"),
+        Ok(Some(sid)) => println!(
+            "Restarted session: {} (started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history)",
+            title, sid
+        ),
+        Ok(None) => println!("✓ Restarted session: {}", title),
     }
     Ok(())
 }
@@ -1559,24 +1650,6 @@ fn wait_decision(
     } else {
         WaitDecision::Continue
     }
-}
-
-/// Confirmed absence only: a gone pane's latch, unless tmux now reports the session present. An
-/// unreachable tmux server leaves a plain `Error`, and a launch that holds the reservation has not
-/// created its pane yet.
-pub(crate) fn is_terminated(
-    status: Status,
-    last_error: &crate::session::LastError,
-    launching: bool,
-    existence: crate::tmux::SessionExistence,
-) -> bool {
-    !launching
-        && (status == Status::Stopped
-            || (status == Status::Error
-                && existence != crate::tmux::SessionExistence::Present
-                && crate::session::reports_tmux_session_gone(last_error))
-            // A capture that loses a vanishing pane reads as Idle, so recheck the pane itself.
-            || existence == crate::tmux::SessionExistence::Absent)
 }
 
 fn confirmed_terminated(inst: &Instance) -> bool {
@@ -1697,26 +1770,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
         (String::new(), "stopped".to_string())
     } else {
         let raw = tmux_session.capture_pane(args.lines)?;
-        let rules_tool =
-            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
-        let status = if let Some((status, _)) =
-            inst.detect_pane_now(profile, &tmux_session, Some((&raw, args.lines)), None)
-        {
-            status.unwrap_or(inst.status)
-        } else {
-            let hook = crate::hooks::read_hook_status(&inst.id)
-                .map(|status| crate::tmux::detect::HookObservation {
-                    status,
-                    age: crate::hooks::read_hook_status_age(&inst.id),
-                })
-                .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
-            match hook {
-                Some(hook) => hook.status,
-                None => tmux_session
-                    .detect_status(profile, &rules_tool)
-                    .unwrap_or_default(),
-            }
-        };
+        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines);
         let content = if args.strip_ansi {
             crate::tmux::utils::strip_ansi(&raw)
         } else {
@@ -1742,718 +1796,206 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     Ok(())
 }
 
-fn rename_success_message(
-    persisted_old_title: &str,
-    committed_title: &str,
-    title_requested: bool,
-) -> String {
-    if title_requested && persisted_old_title != committed_title {
-        format!("✓ Renamed session: {persisted_old_title} → {committed_title}")
+/// The status shown beside a capture. A dead pane is an error whatever its last frame reads as,
+/// as in the status poll.
+fn captured_status(
+    profile: &str,
+    inst: &Instance,
+    session: &crate::tmux::Session,
+    raw: &str,
+    lines: usize,
+) -> Status {
+    let status = if let Some((status, _)) =
+        inst.detect_pane_now(profile, session, Some((raw, lines)), None)
+    {
+        status.unwrap_or(inst.status)
     } else {
-        format!("✓ Updated session: {committed_title}")
+        let rules_tool =
+            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
+        let hook = crate::hooks::read_hook_status(&inst.id)
+            .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
+        match hook {
+            Some(status) => status,
+            None => session
+                .detect_status(profile, &rules_tool)
+                .unwrap_or_default(),
+        }
+    };
+    match status {
+        Status::Idle | Status::Running | Status::Waiting if session.is_pane_dead() => Status::Error,
+        other => other,
     }
 }
 
 async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
-    if args.title.is_none() && args.group.is_none() && args.branch.is_none() {
-        bail!("At least one of --title, --group or --branch must be specified");
-    }
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
+    use crate::daemon::{CliRenameOptions, RenameSessionBody};
 
-    let storage = Storage::open_unwatched(profile)?;
-
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?.clone()
-    } else {
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
-
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
-        } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+    anyhow::ensure!(
+        args.title.is_some() || args.group.is_some() || args.branch.is_some(),
+        "At least one of --title, --group or --branch must be specified"
+    );
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = match discover_env() {
+        Some(endpoint) => {
+            anyhow::ensure!(
+                args.identifier.is_some(),
+                "Specify a session ID or title when using a remote Daemon."
+            );
+            endpoint
         }
+        None => require_local_read_daemon().await?,
     };
-
-    let id = inst.id.clone();
-    let title_requested = args.title.is_some();
-    let session_lock_required = title_requested || args.rename_branch || args.branch.is_some();
-
-    let _identity_lock = acquire_session_identity_lock()?;
-    let _session_title_lock = if session_lock_required {
-        Some(
-            crate::session::acquire_session_title_lock(&id)
-                .context("failed to acquire session title lock")?,
-        )
-    } else {
-        None
-    };
-    let _lifecycle_lock = if session_lock_required {
-        Some(
-            storage
-                .acquire_instance_lifecycle_lock(&id)
-                .context("failed to acquire session lifecycle lock")?,
-        )
-    } else {
-        None
-    };
-    let (authoritative_instances, _groups) = storage.load_with_groups()?;
-    let inst = authoritative_instances
-        .iter()
-        .find(|instance| instance.id == id)
-        .ok_or_else(|| anyhow::anyhow!("Session not found: {}", id))?;
-    let mut inst = inst.clone();
-    if let Err(error) = crate::session::worktree_reconcile::reconcile_and_persist_locked(
-        &storage,
-        &mut inst,
-        &mut Default::default(),
-    ) {
-        tracing::warn!(target: "cli.session", session = %id, "worktree path reconciliation skipped: {error}");
-    }
-    let old_title = inst.title.clone();
-    let effective_title = args
-        .title
-        .clone()
-        .unwrap_or_else(|| old_title.clone())
-        .trim()
-        .to_string();
-    let new_group = args.group.as_ref().map(|g| g.trim().to_string());
-
-    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
-    let tied = inst.tie_workdir_applies(config.session.tie_workdir_to_name);
-    let tied_edit = args.branch.is_none() && tied && (args.title.is_some() || args.rename_branch);
-    let duplicate_path = if tied_edit {
-        crate::session::worktree_edit::derived_worktree_path(
-            std::path::Path::new(&inst.project_path),
-            &effective_title,
-        )
-    } else {
-        inst.project_path.clone()
-    };
-    let mut renamed = inst.clone();
-    renamed.title = effective_title.clone();
-    renamed.project_path = duplicate_path;
-    ensure_unique(&authoritative_instances, &inst, &renamed)?;
-
-    let mut new_path: Option<String> = None;
-    let mut new_branch: Option<String> = None;
-    if let Some(branch) = &args.branch {
-        let info = inst
-            .worktree_info
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Branch-only rename requires a managed worktree"))?;
-        if branch != &info.branch {
-            let path = std::path::Path::new(&inst.project_path).canonicalize()?;
-            let repo = std::path::Path::new(&info.main_repo_path).canonicalize()?;
-            let same_branch = |main_repo: &str, name: &str| {
-                name == info.branch
-                    && std::path::Path::new(main_repo).canonicalize().ok().as_ref() == Some(&repo)
-            };
-            for other_profile in crate::session::list_profiles()? {
-                let rows = Storage::open_unwatched(&other_profile)?.load()?;
-                if rows.iter().any(|other| {
-                    other.id != id
-                        && !other.is_trashed()
-                        && (std::path::Path::new(&other.project_path)
-                            .canonicalize()
-                            .ok()
-                            .as_ref()
-                            == Some(&path)
-                            || other
-                                .worktree_info
-                                .as_ref()
-                                .is_some_and(|wt| same_branch(&wt.main_repo_path, &wt.branch))
-                            || other.workspace_info.as_ref().is_some_and(|workspace| {
-                                workspace
-                                    .repos
-                                    .iter()
-                                    .any(|wt| same_branch(&wt.main_repo_path, &wt.branch))
-                            }))
-                }) {
-                    bail!("Another session shares this branch or worktree in profile {other_profile}; rename is not isolated");
-                }
-            }
-        }
-        if crate::session::worktree_edit::rename_worktree_branch(
-            info,
-            std::path::Path::new(&inst.project_path),
-            branch,
-        )? {
-            new_branch = Some(branch.clone());
-        }
-    } else if tied_edit {
-        let current_path = inst.project_path.clone();
-        let worktree_info = inst
-            .worktree_info
-            .clone()
-            .expect("tie_workdir_applies implies worktree_info is Some");
-        let leaf = crate::session::worktree_edit::worktree_leaf_from_title(&effective_title);
-        let moves_worktree = crate::session::worktree_edit::worktree_move_required(
-            std::path::Path::new(&current_path),
-            &leaf,
-        );
-        let renames_branch = crate::session::worktree_edit::worktree_branch_rename_required(
-            &worktree_info,
-            &leaf,
-            args.rename_branch,
-        );
-        let is_sandboxed = inst.is_sandboxed();
-        if moves_worktree || renames_branch {
-            let mut live = inst.clone();
-            live.source_profile = profile.to_string();
-            crate::tmux::refresh_session_cache();
-            live.update_status_with_metadata(None, None);
-            worktree_edit_gate(
-                &id,
-                is_sandboxed,
-                live.status.blocks_worktree_edit(),
-                WorktreeChange {
-                    moves_dir: moves_worktree,
-                    renames_branch,
-                },
-                false,
-            )?;
-        }
-        match apply_worktree_edit(
-            crate::session::worktree_edit::WorktreeEditRequest {
-                worktree_info: &worktree_info,
-                current_path: std::path::Path::new(&current_path),
-                new_name: &leaf,
-                rename_branch: args.rename_branch,
-            },
-            &id,
-            is_sandboxed,
-        ) {
-            Ok(outcome) => {
-                if let Some(warning) = &outcome.warning {
-                    eprintln!("Warning: {warning}");
-                }
-                new_path = Some(outcome.new_path.to_string_lossy().to_string());
-                new_branch = outcome.new_branch;
-            }
-            Err(crate::session::worktree_edit::WorktreeEditError::Unchanged) => {}
-            Err(e) => return Err(e.into()),
-        }
-    } else if args.rename_branch {
-        bail!("--rename-branch only applies to a tied aoe-managed worktree session (session.tie_workdir_to_name)");
-    }
-
-    let persist = storage.update(|instances, groups| {
-        let inst = instances
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", id))?;
-        let persisted_old_title = inst.title.clone();
-        if title_requested {
-            inst.title = effective_title.clone();
-        }
-        if let Some(path) = &new_path {
-            inst.project_path = path.clone();
-        }
-        if let Some(branch) = &new_branch {
-            if let Some(wt) = inst.worktree_info.as_mut() {
-                wt.branch = branch.clone();
-            }
-        }
-        if let Some(group) = &new_group {
-            inst.group_path = group.clone();
-        }
-        let committed_title = inst.title.clone();
-        let group_path = inst.group_path.clone();
-        if !group_path.is_empty() {
-            let mut group_tree = GroupTree::new_with_groups(instances, groups);
-            group_tree.create_group(&group_path);
-            *groups = group_tree.get_all_groups();
-        }
-        Ok((persisted_old_title, committed_title))
-    });
-    let (persisted_old_title, committed_title) = match persist {
-        Ok(titles) => titles,
-        Err(error) => {
-            if args.branch.is_some() {
-                if let Some(branch) = &new_branch {
-                    let info = inst
-                        .worktree_info
-                        .as_ref()
-                        .expect("branch rename checked worktree metadata");
-                    let stored = storage.load().map_err(|_| anyhow::anyhow!("Session metadata write failed ({error}) and its state cannot be read. Branch is {branch}; directory unchanged. Inspect before retrying."))?;
-                    let persisted_branch = stored
-                        .iter()
-                        .find(|row| row.id == id)
-                        .and_then(|row| row.worktree_info.as_ref())
-                        .map(|wt| wt.branch.as_str());
-                    if persisted_branch == Some(info.branch.as_str()) {
-                        if let Err(rollback) =
-                            crate::session::worktree_edit::rollback_worktree_branch(
-                                info,
-                                std::path::Path::new(&inst.project_path),
-                                branch,
-                            )
-                        {
-                            bail!("Session metadata failed: {error}; branch rollback also failed: {rollback}. The directory is unchanged; inspect Git and session metadata before continuing.");
-                        }
-                    } else if persisted_branch != Some(branch.as_str()) {
-                        bail!("Session metadata failed: {error}; its branch changed concurrently. Directory unchanged; inspect before continuing.");
-                    }
-                }
-            }
-            if let Some(path) = &new_path {
-                bail!("Worktree was moved on disk to {path}, but persisting the new session metadata failed: {error}. Re-run to retry.");
-            }
-            return Err(error);
-        }
-    };
-    drop(_identity_lock);
-
-    let committed_title_changed = title_requested && persisted_old_title != committed_title;
-    if committed_title_changed {
-        let rekey_id = id.clone();
-        let rekey_old_title = persisted_old_title.clone();
-        let rekey_new_title = committed_title.clone();
-        let warning = match tokio::task::spawn_blocking(move || {
-            rekey_tmux(&rekey_id, &rekey_old_title, &rekey_new_title)
-        })
-        .await
-        {
-            Ok(warning) => warning,
-            Err(error) => Some(rekey_warning(&error)),
-        };
-        if let Some(warning) = warning {
-            eprintln!("Warning: {warning}");
-        }
-    }
-
-    if args.branch.is_some() {
-        if let Some(branch) = &new_branch {
-            println!("✓ Branch renamed to: {branch} (worktree directory unchanged)");
-        }
-    }
-    if let Some(path) = &new_path {
-        println!("✓ Worktree moved to: {}", path);
-        if let Some(branch) = &new_branch {
-            println!("  Branch renamed to: {}", branch);
-        }
-    }
-    println!(
-        "{}",
-        rename_success_message(&persisted_old_title, &committed_title, title_requested,)
+    let local = endpoint.unix_path().is_some();
+    let (client, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    anyhow::ensure!(
+        info.cli_rename,
+        "Daemon does not support profile-fenced session rename; upgrade the Daemon"
+    );
+    anyhow::ensure!(!info.read_only, "Daemon is read-only; request refused");
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
     );
 
+    let contents = client.runtime_snapshot(&info.epoch).await?.contents;
+    let row = select_name_edit_target(profile, args.identifier.as_deref(), local, &info, contents)
+        .await?;
+    let explicit_branch = args.branch.is_some();
+    let outcome = client
+        .rename_session(
+            &row.id,
+            &RenameSessionBody {
+                title: args.title,
+                group: args.group.map(|group| group.trim().to_owned()),
+                profile: None,
+                rename_branch: args.rename_branch,
+                cli: Some(CliRenameOptions {
+                    expected_profile: row.profile,
+                    branch: args.branch,
+                }),
+            },
+            &info.epoch,
+        )
+        .await
+        .map_err(rename_mutation_error)?
+        .outcome;
+    let receipt = outcome.cli.context(RENAME_UNCONFIRMED)?;
+    use super::terminal_text;
+    for warning in outcome.warnings {
+        eprintln!("Warning: {}", terminal_text(&warning));
+    }
+    if let Some(path) = receipt.new_path {
+        println!("✓ Worktree moved to: {}", terminal_text(&path));
+    }
+    if let Some(branch) = receipt.new_branch {
+        let branch = terminal_text(&branch);
+        if explicit_branch {
+            println!("✓ Branch renamed to: {branch} (worktree directory unchanged)");
+        } else {
+            println!("  Branch renamed to: {branch}");
+        }
+    }
+    let title = terminal_text(&receipt.title);
+    if receipt.old_title != receipt.title {
+        println!(
+            "✓ Renamed session: {} → {title}",
+            terminal_text(&receipt.old_title)
+        );
+    } else {
+        println!("✓ Updated session: {title}");
+    }
     Ok(())
 }
 
-#[cfg(test)]
-mod rename_tests {
-    use super::{rename_session, rename_success_message, RenameArgs};
-    use crate::session::{Instance, Status, Storage};
-    use serial_test::serial;
+const RENAME_UNCONFIRMED: &str =
+    "Rename outcome unconfirmed; check the session and worktree before retrying";
 
-    fn args(
-        id: &str,
-        title: Option<&str>,
-        group: Option<&str>,
-        branch: Option<&str>,
-    ) -> RenameArgs {
-        RenameArgs {
-            identifier: Some(id.to_string()),
-            title: title.map(str::to_owned),
-            group: group.map(str::to_owned),
-            rename_branch: false,
-            branch: branch.map(str::to_owned),
+fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
+    use reqwest::StatusCode;
+
+    match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ProfileMismatch),
+            ..
+        } => anyhow::anyhow!(
+            "Session no longer belongs to the selected profile; nothing was renamed"
+        ),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::RuntimeEpochMismatch),
+            ..
+        } => anyhow::anyhow!("Daemon changed before the rename. Reconnect before sending changes."),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ..
+        } => anyhow::anyhow!(RENAME_UNCONFIRMED),
+        DaemonClientError::Status { status, code, .. }
+            if *code == Some(ApiErrorCode::RenameNotApplied)
+                || (status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT) =>
+        {
+            anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
         }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn branch_rename_preserves_worktree_and_updates_metadata() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let worktree = dir.path().join("agent-fixed");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |path: &std::path::Path, args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(path)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
-        git(&repo, &["init", "-b", "main"]);
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        );
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "agent-old",
-                worktree.to_str().unwrap(),
-            ],
-        );
-        let head = git(&worktree, &["rev-parse", "HEAD"]);
-        std::fs::write(worktree.join("uncommitted.txt"), "keep me").unwrap();
-        let storage = Storage::new_unwatched("branch-only").unwrap();
-        let mut target = Instance::new("Old Title", worktree.to_str().unwrap());
-        target.status = Status::Running;
-        target.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "agent-old".into(),
-            main_repo_path: repo.to_str().unwrap().into(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: Some("main".into()),
-        });
-        let id = target.id.clone();
-        storage
-            .update(|instances, _| {
-                instances.push(target);
-                Ok(())
-            })
-            .unwrap();
-        let external = dir.path().join("external");
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--force",
-                external.to_str().unwrap(),
-                "agent-old",
-            ],
-        );
-        std::fs::write(external.join("external.txt"), "keep external").unwrap();
-        let before = serde_json::to_value(storage.load().unwrap()).unwrap();
-        let shared = rename_session(
-            "branch-only",
-            args(&id, Some("Must not apply"), None, Some("blocked-shared")),
-        )
-        .await
-        .unwrap_err();
-        assert!(shared.to_string().contains("another Git worktree"));
-        assert_eq!(
-            serde_json::to_value(storage.load().unwrap()).unwrap(),
-            before
-        );
-        for path in [&worktree, &external] {
-            assert_eq!(git(path, &["branch", "--show-current"]), "agent-old");
-            assert_eq!(git(path, &["rev-parse", "HEAD"]), head);
-        }
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
-        assert_eq!(
-            std::fs::read_to_string(external.join("external.txt")).unwrap(),
-            "keep external"
-        );
-        assert!(git(&repo, &["branch", "--list", "blocked-shared"]).is_empty());
-        git(
-            &repo,
-            &["worktree", "remove", "--force", external.to_str().unwrap()],
-        );
-        for branch in ["olof/bemlo-123-task", "olof/bemlo-123-task"] {
-            rename_session("branch-only", args(&id, Some(branch), None, Some(branch)))
-                .await
-                .unwrap();
-        }
-        let target = storage.load().unwrap().pop().unwrap();
-        assert_eq!(target.project_path, worktree.to_str().unwrap());
-        assert_eq!(target.title, "olof/bemlo-123-task");
-        assert_eq!(target.worktree_info.unwrap().branch, "olof/bemlo-123-task");
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "olof/bemlo-123-task"
-        );
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
-        for branch in ["bad name", "-option", "bad..name", "refs/heads/"] {
-            assert!(rename_session(
-                "branch-only",
-                args(&id, Some("Must not apply"), None, Some(branch)),
-            )
-            .await
-            .is_err());
-        }
-        git(&repo, &["remote", "add", "origin", "."]);
-        git(
-            &repo,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/olof/bemlo-123-task",
-            ],
-        );
-        for title in [Some("Updated title"), None, Some("olof/bemlo-123-task")] {
-            rename_session(
-                "branch-only",
-                RenameArgs {
-                    identifier: Some(id.clone()),
-                    title: title.map(str::to_owned),
-                    group: None,
-                    rename_branch: false,
-                    branch: Some("olof/bemlo-123-task".into()),
-                },
-            )
-            .await
-            .unwrap();
-            let current = storage.load().unwrap().pop().unwrap();
-            assert_eq!(current.title, title.unwrap_or("Updated title"));
-            assert_eq!(current.project_path, worktree.to_str().unwrap());
-            assert_eq!(current.worktree_info.unwrap().branch, "olof/bemlo-123-task");
-            assert_eq!(
-                git(&worktree, &["branch", "--show-current"]),
-                "olof/bemlo-123-task"
-            );
-            assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-            assert_eq!(
-                std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-                "keep me"
-            );
-        }
-        let protected = rename_session(
-            "branch-only",
-            args(&id, None, None, Some("blocked-default")),
-        )
-        .await
-        .unwrap_err();
-        assert!(protected.to_string().contains("default branch"));
-        git(
-            &repo,
-            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
-        );
-        let peer_storage = Storage::new_unwatched("branch-peer").unwrap();
-        for with_worktree_info in [true, false] {
-            let mut peer = Instance::new("Peer", worktree.join(".").to_str().unwrap());
-            if with_worktree_info {
-                peer.worktree_info = storage.load().unwrap()[0].worktree_info.clone();
-                peer.worktree_info.as_mut().unwrap().managed_by_aoe = false;
-            }
-            peer_storage
-                .update(|rows, _| {
-                    *rows = vec![peer];
-                    Ok(())
-                })
-                .unwrap();
-            let shared = rename_session(
-                "branch-only",
-                args(&id, Some("Must not apply"), None, Some("would-change-peer")),
-            )
-            .await
-            .unwrap_err();
-            assert!(shared.to_string().contains("profile branch-peer"));
-            assert_eq!(
-                git(&worktree, &["branch", "--show-current"]),
-                "olof/bemlo-123-task"
-            );
-            assert_eq!(storage.load().unwrap()[0].title, "olof/bemlo-123-task");
-        }
-        peer_storage
-            .update(|rows, _| {
-                rows.clear();
-                Ok(())
-            })
-            .unwrap();
-        let error = rename_session(
-            "branch-only",
-            args(&id, Some("collision"), None, Some("main")),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("already exists"));
-        assert_eq!(storage.load().unwrap()[0].title, "olof/bemlo-123-task");
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "olof/bemlo-123-task"
-        );
-
-        let info = storage.load().unwrap()[0].worktree_info.clone().unwrap();
-        git(&worktree, &["branch", "-m", "rollback-source"]);
-        git(&worktree, &["checkout", "-b", "external-checkout"]);
-        let refs = git(&repo, &["show-ref", "--heads"]);
-        let error = crate::session::worktree_edit::rollback_worktree_branch(
-            &info,
-            &worktree,
-            "rollback-source",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("changed concurrently"));
-        assert_eq!(git(&repo, &["show-ref", "--heads"]), refs);
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "external-checkout"
-        );
-        assert_eq!(
-            storage.load().unwrap()[0]
-                .worktree_info
-                .as_ref()
-                .unwrap()
-                .branch,
-            info.branch
-        );
-        git(&worktree, &["checkout", "rollback-source"]);
-        crate::session::worktree_edit::rollback_worktree_branch(
-            &info,
-            &worktree,
-            "rollback-source",
-        )
-        .unwrap();
-        assert_eq!(git(&worktree, &["branch", "--show-current"]), info.branch);
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn rename_rejects_duplicate_pair_but_allows_group_only_change() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let storage = Storage::new_unwatched("rename-duplicate").unwrap();
-        let existing = Instance::new("main branch", "/tmp/repo/");
-        let target = Instance::new("throwaway", "/tmp/repo");
-        let target_id = target.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![existing, target];
-                Ok(())
-            })
-            .unwrap();
-
-        let error = rename_session(
-            "rename-duplicate",
-            args(&target_id, Some("main branch"), None, None),
-        )
-        .await
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Session already exists with same title and path"));
-
-        rename_session(
-            "rename-duplicate",
-            args(&target_id, None, Some("work"), None),
-        )
-        .await
-        .unwrap();
-
-        let instances = storage.load().unwrap();
-        let target = instances
-            .iter()
-            .find(|instance| instance.id == target_id)
-            .unwrap();
-        assert_eq!(target.title, "throwaway");
-        assert_eq!(target.group_path, "work");
-        let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-        let existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
-        let mut tied = Instance::new("main branch", "/tmp/worktrees/drifted");
-        tied.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "drifted".to_string(),
-            main_repo_path: "/tmp/repo".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        let tied_id = tied.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![existing, tied];
-                Ok(())
-            })
-            .unwrap();
-
-        let error = rename_session(
-            "rename-duplicate",
-            args(&tied_id, Some("main branch"), None, None),
-        )
-        .await
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Session already exists with same title and path"));
-        let tied = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|instance| instance.id == tied_id)
-            .unwrap();
-        assert_eq!(tied.title, "main branch");
-        assert_eq!(tied.project_path, "/tmp/worktrees/drifted");
-
-        let mut active = Instance::new("Main Branch", "/tmp/worktrees/main-branch");
-        active.status = Status::Running;
-        active.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "main-branch".to_string(),
-            main_repo_path: "/tmp/repo".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        let active_id = active.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![active];
-                Ok(())
-            })
-            .unwrap();
-
-        rename_session(
-            "rename-duplicate",
-            args(&active_id, Some("Main Branch"), None, None),
-        )
-        .await
-        .expect("active cwd-stable title no-op must succeed");
-        let active = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|instance| instance.id == active_id)
-            .unwrap();
-        assert_eq!(active.title, "Main Branch");
-        assert_eq!(active.project_path, "/tmp/worktrees/main-branch");
-    }
-
-    #[test]
-    fn group_only_success_uses_authoritative_committed_title() {
-        assert_eq!(
-            rename_success_message("stale resolver title", "peer committed title", false),
-            "✓ Updated session: peer committed title"
-        );
+        _ => anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+            .context(RENAME_UNCONFIRMED),
     }
 }
 
+async fn select_name_edit_target(
+    profile: &str,
+    identifier: Option<&str>,
+    local: bool,
+    info: &RuntimeInfo,
+    mut contents: RuntimeContents,
+) -> Result<SessionResponse> {
+    let profile = runtime_profile(profile, &contents.default_profile, &contents.profiles)?;
+    if let Some(identifier) = identifier {
+        contents.sessions.retain(|row| row.profile == profile);
+        return super::resolve_session(identifier, &contents.sessions).cloned();
+    }
+    anyhow::ensure!(
+        local && info.local_owner,
+        "Specify a session ID or title when using a remote Daemon."
+    );
+    let socket = info
+        .tmux_socket
+        .clone()
+        .context("Daemon has no local tmux socket. Specify a session ID or title.")?;
+    let caller = tokio::task::spawn_blocking(move || {
+        crate::tmux::current_session_for_current_pane_on(Some(&socket))
+    })
+    .await??
+    .context("Not in a managed tmux session. Specify a session ID or run inside tmux.")?;
+    let mut matches = contents.sessions.into_iter().filter(|row| {
+        crate::tmux::agent_session_belongs_to_marked(&caller.name, caller.kind, &row.id)
+    });
+    let row = matches
+        .next()
+        .context("Current tmux session is not an Agent of Empires session")?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Current tmux session matches multiple sessions. Specify a full session ID."
+    );
+    anyhow::ensure!(
+        row.profile == profile,
+        "Current tmux session is not in the selected profile"
+    );
+    Ok(row)
+}
+
 async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<()> {
-    use crate::acp::client::{
-        daemon_manager::require_local_read_daemon, discovery::discover_env, HttpClient,
-    };
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
 
     anyhow::ensure!(
         !matches!(
@@ -2487,51 +2029,20 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
         "Daemon does not support CLI worktree name edits; upgrade the Daemon"
     );
 
-    let mut contents = client
+    let contents = client
         .runtime_snapshot(&info.epoch)
         .await
         .map_err(worktree_name_terminal_error)?
         .contents;
-    let profile = runtime_profile(profile, &contents.default_profile, &contents.profiles)?;
-    let row = if let Some(identifier) = &args.identifier {
-        contents.sessions.retain(|row| row.profile == profile);
-        super::resolve_session(identifier, &contents.sessions)?
-    } else {
-        anyhow::ensure!(
-            local && info.local_owner,
-            "Specify a session ID or title when using a remote Daemon."
-        );
-        let socket = info
-            .tmux_socket
-            .context("Daemon has no local tmux socket. Specify a session ID or title.")?;
-        let caller = tokio::task::spawn_blocking(move || {
-            crate::tmux::current_session_for_current_pane_on(Some(&socket))
-        })
-        .await??
-        .context("Not in a managed tmux session. Specify a session ID or run inside tmux.")?;
-        let mut matches = contents.sessions.iter().filter(|row| {
-            crate::tmux::agent_session_belongs_to_marked(&caller.name, caller.kind, &row.id)
-        });
-        let row = matches
-            .next()
-            .context("Current tmux session is not an Agent of Empires session")?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Current tmux session matches multiple sessions. Specify a full session ID."
-        );
-        anyhow::ensure!(
-            row.profile == profile,
-            "Current tmux session is not in the selected profile"
-        );
-        row
-    };
+    let row = select_name_edit_target(profile, args.identifier.as_deref(), local, &info, contents)
+        .await?;
     let outcome = client
         .set_worktree_name(
             &row.id,
             &crate::daemon::SetWorktreeNameBody {
                 name: args.name,
                 rename_branch: args.rename_branch,
-                expected_profile: Some(row.profile.clone()),
+                expected_profile: Some(row.profile),
             },
             &info.epoch,
         )
@@ -2652,32 +2163,99 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
     let lifecycle_lock = storage
         .acquire_instance_lifecycle_lock(&target_id)
         .context("failed to acquire instance resume-target lock")?;
+    let inst = storage
+        .load()?
+        .into_iter()
+        .find(|instance| instance.id == target_id)
+        .context("session no longer exists")?;
+    let pending_recovery = inst
+        .terminal_handoff
+        .as_ref()
+        .map(|intent| (intent.id, intent.stage));
+    if let Some((_, stage)) = pending_recovery {
+        anyhow::ensure!(
+            matches!(
+                stage,
+                crate::session::TerminalHandoffStage::TerminalCommitOwed
+                    | crate::session::TerminalHandoffStage::TerminalLaunchOwed
+                    | crate::session::TerminalHandoffStage::ProjectionCleanupOwed
+            ),
+            "terminal handoff must finish original retirement before its native target can change"
+        );
+        let pending = inst.terminal_handoff.as_ref().expect("pending recovery");
+        anyhow::ensure!(
+            pending.final_event_seq.is_some(),
+            "original retirement completion has not been durably captured"
+        );
+        anyhow::ensure!(
+            pending.profile == storage.profile()
+                && pending.profile_identity == storage.bound_profile_identity()?
+                && pending.generation == inst.lifecycle_generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        pending.ensure_original_stopped(&inst.id)?;
+        // The target launch may own newer units than the retired Native Original.
+        // Observe those exact obligations without stopping or adopting a new peer.
+        let target_scopes = crate::process::systemd::resolve_unknown_scopes(
+            &inst.id,
+            inst.terminal_scopes.as_deref(),
+        )
+        .context("terminal target scope ownership remains unresolved")?;
+        for scope in &target_scopes {
+            anyhow::ensure!(crate::process::systemd::scope_stopped(&inst.id, scope)?,
+                        "terminal target scope remains live; complete its explicit shutdown before selecting a target");
+        }
+        if let Some(launch) = pending.launch.as_ref() {
+            let socket = launch.receipt.as_ref().map(|receipt| receipt.server.socket.as_str())
+                    .or_else(|| launch.birth_inventory.as_ref().map(|inventory| inventory.socket()))
+                    .context("terminal handoff has neither a pane receipt nor a pre-launch inventory; no target was changed. Verify the original execution independently and recover the conversation in a separate session")?;
+            let complete = crate::tmux::utils::capture_pane_birth_inventory(
+                Some(socket),
+                &crate::tmux::TmuxCommandDeadline::new(),
+            )
+            .context("cannot prove terminal pane absence from its complete physical inventory")?;
+            if let Some(receipt) = launch.receipt.as_deref() {
+                if complete.receipt_present(receipt)? {
+                    let actual = inst.tmux_session()?;
+                    let probe = crate::session::Instance::ensure_terminal_handoff_pane_matches(
+                        actual.name(),
+                        crate::session::TerminalHandoffKey {
+                            id: pending.id,
+                            generation: pending.generation,
+                        },
+                        launch,
+                    )?;
+                    anyhow::ensure!(probe == crate::tmux::utils::PaneProbe::Dead,
+                            "terminal handoff pane is live; close it explicitly in tmux before selecting a target");
+                }
+            } else {
+                complete.ensure_only_preexisting_panes(
+                    launch
+                        .birth_inventory
+                        .as_ref()
+                        .context("missing pre-birth physical inventory")?,
+                )?;
+            }
+        } else {
+            anyhow::ensure!(
+                        stage == crate::session::TerminalHandoffStage::TerminalCommitOwed
+                            && !pending.launch_started,
+                        "terminal handoff has no pre-birth checkpoint; cannot prove an unknown birth absent"
+                    );
+        }
+    }
+    let expected_handoff = serde_json::to_value(&inst.terminal_handoff)?;
+    let snapshot = inst;
     let title = storage.update(|instances, _groups| {
         super::patch_instance(instances, &target_id, |inst| {
-            let pending_recovery = inst.terminal_handoff.as_ref().map(|intent| (intent.id, intent.stage));
-            if let Some((_, stage)) = pending_recovery {
-                anyhow::ensure!(matches!(stage,
-                    crate::session::TerminalHandoffStage::TerminalCommitOwed
-                        | crate::session::TerminalHandoffStage::TerminalLaunchOwed),
-                    "terminal handoff must finish original retirement before its native target can change");
-                let pending = inst.terminal_handoff.as_ref().expect("pending recovery");
-                anyhow::ensure!(pending.final_event_seq.is_some(),
-                    "original retirement completion has not been durably captured");
-                anyhow::ensure!(pending.profile == storage.profile()
-                    && pending.profile_identity == storage.bound_profile_identity()?
-                    && pending.generation == inst.lifecycle_generation,
-                    crate::session::LifecycleReservationError::Superseded);
-                pending.ensure_original_stopped(&inst.id)?;
-                let pane = inst.tmux_session()?;
-                if pane.exists_live() {
-                    anyhow::ensure!(pane.is_pane_dead(),
-                        "terminal handoff pane is live; retry disable to complete adoption before changing its target");
-                    let launch = pending.launch.as_ref().ok_or_else(|| anyhow::anyhow!(
-                        "existing dead pane has no handoff receipt; pane retained"))?;
-                    crate::session::Instance::ensure_terminal_handoff_pane_matches(pane.name(),
-                        crate::session::TerminalHandoffKey { id: pending.id, generation: pending.generation }, launch)?;
-                }
-            }
+            anyhow::ensure!(
+                inst.created_at == snapshot.created_at
+                    && inst.lifecycle_generation == snapshot.lifecycle_generation
+                    && inst.title == snapshot.title
+                    && inst.terminal_scopes == snapshot.terminal_scopes
+                    && serde_json::to_value(&inst.terminal_handoff)? == expected_handoff,
+                crate::session::LifecycleReservationError::Superseded
+            );
             inst.source_profile = storage.profile().to_string();
             if inst.is_structured() && pending_recovery.is_none() {
                 anyhow::ensure!(args.store.is_some() && matches!((&new_intent, inst.acp_session_id.as_deref()), (crate::session::ResumeIntent::Use(sid), Some(acp_sid)) if sid == acp_sid),
@@ -2692,7 +2270,7 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
             inst.resume_binding = binding;
             inst.resume_intent = new_intent.clone();
             inst.resume_probe_failed_sid = None;
-            if let Some((intent_id, _)) = pending_recovery {
+            if let Some((intent_id, stage)) = pending_recovery {
                 let context = match &new_intent {
                     crate::session::ResumeIntent::Use(_) => {
                         let native_store = inst.resume_binding.as_ref().and_then(|binding| binding.execution.clone())
@@ -2718,7 +2296,10 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
                 pending.source_acp_session_id = source_acp_session_id;
                 pending.set_terminal(Some(target));
                 pending.launch_started = false;
-                // Retain the original checkpoint solely as the owned dead-pane receipt.
+                if stage == crate::session::TerminalHandoffStage::ProjectionCleanupOwed {
+                    pending.stage = crate::session::TerminalHandoffStage::TerminalLaunchOwed;
+                }
+                // Keep pending.launch as prior-attempt evidence, not proof of an unrecorded birth.
             }
             Ok(inst.title.clone())
         })
@@ -2743,95 +2324,136 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
 }
 
 async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let instances = storage.load()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    let id = inst.id.clone();
-    let title = inst.title.clone();
-    let is_sandboxed = inst.is_sandboxed();
+    use super::terminal_text;
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
+    use crate::daemon::{AttachProjectBody, AttachedWorkerOutcome};
 
-    if inst.status.blocks_worktree_edit() {
-        bail!(
-            "'{title}' has a turn in flight and attaching restarts the agent. Wait for it to \
-             finish, or stop the session first."
-        );
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = require_config_daemon().await?;
+    let local = endpoint.unix_path().is_some();
+    let (daemon, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.cli_attach_project,
+        "Daemon does not support profile-fenced project attachment; upgrade the Daemon"
+    );
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
+    );
+    let (_, row) = snapshot_row(
+        &daemon,
+        &info,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
+
+    let mut project = args.project;
+    if local {
+        let path = std::path::Path::new(&project);
+        if path.is_relative() && path.exists() {
+            project = std::env::current_dir()?
+                .join(path)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("The project path is not valid UTF-8"))?;
+        }
     }
-
-    let repo_path = if std::path::Path::new(&args.project).exists()
-        || args.project.contains(std::path::MAIN_SEPARATOR)
-    {
-        std::path::PathBuf::from(&args.project)
-    } else {
-        let resolved =
-            crate::session::projects::resolve_names(profile, std::slice::from_ref(&args.project))?;
-        match resolved.into_iter().next() {
-            Some(p) => std::path::PathBuf::from(p.path),
-            None => bail!("Project '{}' is not in the registry", args.project),
-        }
+    eprintln!(
+        "Attaching '{}' to '{}'; this can take several minutes.",
+        terminal_text(&project),
+        terminal_text(&row.title)
+    );
+    let body = AttachProjectBody {
+        project,
+        attach_existing_branch: args.attach_existing_branch,
+        expected_profile: Some(row.profile),
     };
-
-    let on_existing = if args.attach_existing_branch {
-        crate::session::attach_project::ExistingBranch::Attach
-    } else {
-        crate::session::attach_project::ExistingBranch::Refuse
-    };
-
-    let plan = crate::session::attach_project::plan(inst, profile, &repo_path, on_existing)?;
-    let restarts = crate::session::attach_project::needs_restart(&plan, is_sandboxed);
-    let quiesced = if restarts {
-        println!("Stopping '{title}' so its working directory can move...");
-        crate::session::attach_project::quiesce_for_conversion(&storage, inst)?
-    } else {
-        crate::session::attach_project::Quiesced::default()
-    };
-
-    let outcome = match crate::session::attach_project::attach_planned(
-        &storage,
-        &id,
-        inst,
-        plan,
-        quiesced.lifecycle_generation,
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            crate::session::attach_project::resume_after_conversion(&storage, &id, quiesced);
-            return Err(e);
-        }
-    };
-
-    println!("Attached '{}' to session '{}'", outcome.repo.name, title);
-    println!("  Worktree: {}", outcome.repo.worktree_path);
+    let outcome = daemon
+        .attach_session_project(&row.id, &body, &info.epoch)
+        .await
+        .map_err(|error| add_project_error(error, &row.id))?
+        .outcome;
+    let attached = outcome.attached;
+    println!(
+        "Attached '{}' to session '{}'",
+        terminal_text(&attached.name),
+        terminal_text(&row.title)
+    );
+    println!("  Worktree: {}", terminal_text(&attached.worktree_path));
     println!(
         "  Branch:   {} ({})",
-        outcome.repo.branch,
-        if outcome.repo.branch_preexisting {
-            "existing, aoe will not delete it"
-        } else {
+        terminal_text(&attached.branch),
+        if attached.branch_created {
             "created"
+        } else {
+            "existing, aoe will not delete it"
         }
     );
-    if let Some(moved_to) = &outcome.moved_to {
-        println!("  Workspace: {moved_to}");
-        println!(
-            "  This session is now a multi-repo workspace; its working directory moved to the \
-             path above."
-        );
+    if let Some(moved_to) = attached.moved_to {
+        println!("  Workspace: {}", terminal_text(&moved_to));
+        println!("  This session is now a multi-repo workspace; its working directory moved to the path above.");
     }
-    for warning in &outcome.warnings {
-        println!("  Warning:  {warning}");
+    for warning in outcome.warnings {
+        println!("  Warning:  {}", terminal_text(&warning));
     }
-
-    if restarts {
-        println!("Restarting the session so it comes up with the new repo.");
-    } else {
-        println!("The agent is already working in this directory, so nothing was restarted.");
+    match outcome.worker {
+        AttachedWorkerOutcome::Restarted => {
+            println!("The agent restarted with the attached project.")
+        }
+        AttachedWorkerOutcome::NotRunning => println!("No agent restart was needed."),
+        AttachedWorkerOutcome::RestartFailed { message } => {
+            println!(
+                "Project attachment committed, but the agent restart was not confirmed: {}",
+                terminal_text(&message)
+            );
+        }
     }
-    for warning in crate::session::attach_project::resume_after_conversion(&storage, &id, quiesced)
-    {
-        println!("  Warning:  {warning}");
-    }
-
     Ok(())
+}
+
+fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
+    let message = match error {
+        DaemonClientError::Status { code: Some(code), .. } => match code {
+            ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
+            ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
+            ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
+            ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
+            ApiErrorCode::AttachBranchExists | ApiErrorCode::AttachProjectRefused => {
+                let mut message = error.to_string();
+                message.retain(|ch| ch == '\n' || !ch.is_control());
+                return anyhow::anyhow!(message);
+            }
+            ApiErrorCode::AttachResumeBound => "The conversation is bound to the current working directory. Clear the resume target before attaching to start a new conversation",
+            ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",
+            ApiErrorCode::SessionNotFound => "The selected session no longer exists",
+            ApiErrorCode::ReadOnly => "The Daemon is read-only; no project was attached",
+            ApiErrorCode::CityhallMode | ApiErrorCode::AccessPolicyDenied => "Daemon policy refused project attachment",
+            _ => return unknown_add_project_outcome(id),
+        },
+        DaemonClientError::Status { status, .. }
+            if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) =>
+        {
+            return anyhow::anyhow!("Project attachment refused (HTTP {status})");
+        }
+        _ => return unknown_add_project_outcome(id),
+    };
+    anyhow::anyhow!("{message}")
+}
+
+fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
+    let id = super::terminal_text(id);
+    anyhow::anyhow!(
+        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying. Check the Daemon log for any retained checkout path",
+        shell_words::quote(&id),
+    )
 }
 
 async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
@@ -2848,7 +2470,8 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         Some(trimmed)
     };
 
-    use crate::acp::client::{discovery::discover_env, require_daemon, HttpClient};
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_daemon;
 
     anyhow::ensure!(
         !matches!(
@@ -2990,14 +2613,7 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod restart_args_tests {
-    use super::{supervise_attach_capture, SessionCommands};
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct Cli {
-        #[command(subcommand)]
-        cmd: SessionCommands,
-    }
+    use super::supervise_attach_capture;
 
     #[test]
     #[serial_test::serial]
@@ -3051,67 +2667,6 @@ mod restart_args_tests {
             Some(second),
             "the final /new identity must be durable even when attach returns an error"
         );
-    }
-
-    #[test]
-    fn restart_parses_identifier_all_and_parallel() {
-        let restart = |argv: &[&str]| {
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::Restart(args) => (args.all, args.identifier, args.parallel),
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(
-            restart(&["aoe", "restart", "claude-3"]).unwrap(),
-            (false, Some("claude-3".to_string()), 3)
-        );
-        assert_eq!(
-            restart(&["aoe", "restart", "--all"]).unwrap(),
-            (true, None, 3)
-        );
-        assert_eq!(
-            restart(&["aoe", "restart", "--all", "--parallel", "5"]).unwrap(),
-            (true, None, 5)
-        );
-        assert!(restart(&["aoe", "restart", "claude-3", "--all"]).is_err());
-    }
-
-    #[test]
-    fn set_base_parses_branch_or_clear_but_not_both() {
-        let set_base = |argv: &[&str]| {
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::SetBase(args) => (args.identifier, args.branch, args.clear),
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(
-            set_base(&["aoe", "set-base", "claude-3", "upstream/main"]).unwrap(),
-            (
-                "claude-3".to_string(),
-                Some("upstream/main".to_string()),
-                false
-            )
-        );
-        assert_eq!(
-            set_base(&["aoe", "set-base", "claude-3", "--clear"]).unwrap(),
-            ("claude-3".to_string(), None, true)
-        );
-        assert!(set_base(&["aoe", "set-base", "claude-3", "main", "--clear"]).is_err());
-    }
-
-    #[test]
-    fn set_base_expected_generation_is_optional_and_numeric() {
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["aoe", "set-base", "claude-3", "main"];
-            argv.extend_from_slice(extra);
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::SetBase(args) => args.expected_generation,
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(parse(&[]).unwrap(), None);
-        assert_eq!(parse(&["--expected-generation", "7"]).unwrap(), Some(7));
-        assert!(parse(&["--expected-generation", "x"]).is_err());
     }
 }
 
@@ -3191,49 +2746,45 @@ mod target_filter_tests {
     }
 }
 
-/// #4116: CLI start and restart refuse an archived or trashed session.
 #[cfg(test)]
-mod start_blocked_tests {
-    use super::{restart_session, start_session, SessionIdArgs};
+mod restart_blocked_tests {
+    use super::{restart_session, SessionIdArgs};
     use crate::session::{Instance, Storage};
     use serial_test::serial;
 
     #[tokio::test]
     #[serial]
-    async fn start_and_restart_refuse_archived_and_trashed_sessions() {
+    async fn restart_refuses_archived_and_trashed_sessions() {
         let shelves: [(fn(&mut Instance), &str); 2] = [
             (Instance::archive, "session is archived; unarchive it first"),
             (Instance::trash, "session is in trash; restore it first"),
         ];
         for (shelve, message) in shelves {
-            for restart in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
-                let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-                let profile = "start-blocked";
-                let mut inst = Instance::new("shelved", "/tmp/x");
-                shelve(&mut inst);
-                let id = inst.id.clone();
-                Storage::new_unwatched(profile)
-                    .unwrap()
-                    .update(|rows, _| {
-                        *rows = vec![inst.clone()];
-                        Ok(())
-                    })
-                    .unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let profile = "restart-blocked";
+            let mut inst = Instance::new("shelved", "/tmp/x");
+            shelve(&mut inst);
+            let id = inst.id.clone();
+            Storage::new_unwatched(profile)
+                .unwrap()
+                .update(|rows, _| {
+                    *rows = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
 
-                let args = SessionIdArgs {
+            let err = restart_session(
+                profile,
+                SessionIdArgs {
                     identifier: id.clone(),
-                };
-                let err = if restart {
-                    restart_session(profile, args).await
-                } else {
-                    start_session(profile, args).await
-                }
-                .unwrap_err();
-                assert_eq!(err.to_string(), message, "restart={restart}");
-                let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
-                assert!(!tmux.exists());
-            }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), message);
+            let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
+            assert!(!tmux.exists());
         }
     }
 }
@@ -3305,6 +2856,107 @@ mod session_mutation_tests {
         let row = stored(&storage, &id);
         assert_eq!(row.resume_intent, ResumeIntent::Use(SID_B.to_string()));
         assert_eq!(row.resume_probe_failed_sid, None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_session_id_repairs_a_retired_handoff_before_birth() {
+        use crate::session::{
+            TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffOutcome,
+            TerminalHandoffStage,
+        };
+
+        let temp = tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let profile = "repair-unborn-handoff";
+        let mut row = Instance::new("handoff", temp.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.source_profile = profile.into();
+        row.lifecycle_generation = 1;
+        row.terminal_scopes = Some(Vec::new());
+        let (_, id) = seed(profile, row.clone());
+        let storage = Storage::open_unwatched(profile).unwrap();
+        let intent_id = uuid::Uuid::new_v4();
+        row.terminal_handoff = Some(Box::new(TerminalHandoffIntent {
+            id: intent_id,
+            profile: profile.into(),
+            profile_identity: storage.bound_profile_identity().unwrap(),
+            generation: 1,
+            target_generation: 1,
+            stage: TerminalHandoffStage::TerminalCommitOwed,
+            context: TerminalHandoffContext::Discard,
+            source_acp_session_id: None,
+            source_event_seq: 0,
+            final_event_seq: Some(0),
+            source_conversation: row.conversation_state(),
+            runner: crate::session::purge_owners::RunnerCapture::Uncaptured {
+                scopes: Vec::new(),
+                producer_epoch: None,
+                producer_id: None,
+                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
+            },
+            unborn_fence: None,
+            terminal: None,
+            outcome: TerminalHandoffOutcome::Fresh,
+            launch_required: true,
+            launch_started: false,
+            launch: None,
+            selector_ended: false,
+        }));
+        storage
+            .update(|rows, _| {
+                rows[0].terminal_handoff = row.terminal_handoff.take();
+                Ok(())
+            })
+            .unwrap();
+        let args = || SetSessionIdArgs {
+            identifier: id.clone(),
+            session_id: String::new(),
+            store: None,
+        };
+        set_session_id(profile, args()).await.unwrap();
+        let repaired = stored(&storage, &id);
+        let handoff = repaired.terminal_handoff.unwrap();
+        assert_eq!(handoff.id, intent_id);
+        assert_eq!(handoff.generation, 2);
+        assert_eq!(handoff.terminal.unwrap().intent, ResumeIntent::Cleared);
+        storage
+            .update(|rows, _| {
+                rows[0].terminal_handoff.as_mut().unwrap().launch_started = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(set_session_id(profile, args()).await.is_err());
+        assert_eq!(stored(&storage, &id).lifecycle_generation, 2);
+        for stage in [
+            TerminalHandoffStage::TerminalLaunchOwed,
+            TerminalHandoffStage::ProjectionCleanupOwed,
+        ] {
+            storage
+                .update(|rows, _| {
+                    let row = &mut rows[0];
+                    let conversation = serde_json::to_value(row.conversation_state())?;
+                    row.view = crate::session::View::Terminal;
+                    let handoff = row.terminal_handoff.as_mut().unwrap();
+                    handoff.stage = stage;
+                    handoff.launch = Some(serde_json::from_value(serde_json::json!({
+                        "generation": handoff.generation,
+                        "prior": conversation,
+                        "launched": conversation,
+                        "capture_started_at": null,
+                        "omp_capture_metadata": null,
+                        "confirm_desired_conversation": false,
+                    }))?);
+                    Ok(())
+                })
+                .unwrap();
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let error = set_session_id(profile, args()).await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("neither a pane receipt nor a pre-launch inventory"));
+            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        }
     }
 
     #[tokio::test]
@@ -3548,63 +3200,87 @@ mod import_tests {
 }
 
 #[cfg(test)]
-mod wait_decision_tests {
-    use super::{adopt_stored, is_terminated, wait_decision, WaitDecision};
-    use crate::session::{
-        Instance, LastError, LifecycleOperation, Status, TmuxAbsence,
-        TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR, TMUX_SESSION_GONE_LEAD,
+mod dead_pane_tests {
+    use super::captured_status;
+    use crate::session::{Instance, Status};
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_dead, TmuxTestSession,
     };
-    use std::time::Duration;
 
-    const SECS: fn(u64) -> Duration = Duration::from_secs;
-
+    /// A dead pane is an error to the status poll and to `session capture`, whatever its last
+    /// frame shows; a live one keeps the status that frame gives it.
     #[test]
-    fn decides_match_stop_timeout_or_continue() {
-        use WaitDecision::*;
-        let cases = [
-            // already in the target state, even with no time left
-            (Status::Idle, vec![Status::Idle], false, 0, 0, Matched),
-            (Status::Idle, vec![Status::Idle], false, 99, 10, Matched),
-            // any one of several targets satisfies the wait
-            (
-                Status::Waiting,
-                vec![Status::Idle, Status::Waiting],
-                false,
-                1,
-                10,
-                Matched,
-            ),
-            (Status::Error, vec![Status::Error], false, 1, 10, Matched),
-            (
-                Status::Running,
-                vec![Status::Idle, Status::Waiting],
-                false,
-                1,
-                10,
-                Continue,
-            ),
-            (Status::Running, vec![Status::Idle], false, 10, 10, TimedOut),
-            (
-                Status::Starting,
-                vec![Status::Idle],
-                false,
-                99,
-                10,
-                TimedOut,
-            ),
-            // termination beats a match, including a gone pane that reads as Error or Idle
-            (Status::Stopped, vec![Status::Idle], true, 1, 10, Terminated),
-            (Status::Error, vec![Status::Error], true, 1, 10, Terminated),
-            (Status::Idle, vec![Status::Idle], true, 1, 10, Terminated),
-        ];
-        for (current, targets, terminated, elapsed, timeout, want) in cases {
-            assert_eq!(
-                wait_decision(current, &targets, terminated, SECS(elapsed), SECS(timeout)),
-                want,
-                "{current:?} {targets:?} terminated={terminated} elapsed={elapsed} timeout={timeout}"
-            );
+    #[serial_test::serial]
+    fn a_dead_pane_is_an_error_to_the_poll_and_to_a_capture() {
+        require_tmux!();
+        const VIEWER: &str = "Showing detailed transcript \u{b7} ctrl+o to toggle";
+        const DIALOG: &str =
+            "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let home = crate::session::test_support::isolate_app_dir();
+        let frame = home.path().join("frame.txt");
+        // (agent, last frame, status before, dead, want); kiro has no manifest.
+        for (tool, screen, before, dead, want) in [
+            ("claude", VIEWER, Status::Running, true, Status::Error),
+            ("claude", VIEWER, Status::Running, false, Status::Running),
+            ("claude", DIALOG, Status::Idle, true, Status::Error),
+            ("claude", DIALOG, Status::Idle, false, Status::Waiting),
+            ("kiro", "Kiro", Status::Running, true, Status::Error),
+            ("kiro", "Kiro", Status::Running, false, Status::Idle),
+        ] {
+            let case = format!("{tool} dead={dead} {screen:?}");
+            // tmux scrolls the top line away when it reports the death.
+            std::fs::write(&frame, format!("\n\n{screen}")).unwrap();
+            let mut inst = Instance::new("dead pane", "/tmp/dead-pane");
+            inst.tool = tool.into();
+            inst.source_profile = "default".into();
+            inst.status = before;
+            let session = inst.tmux_session().unwrap();
+            settle_server();
+            let _guard = TmuxTestSession::from_name(session.name());
+            let script = format!("cat '{}'; exec cat", frame.display());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name()]
+                .into_iter()
+                .chain(["-x", "120", "-y", "40", &script])
+                .map(str::to_owned)
+                .collect();
+            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+            let tmux = |args: &[&str]| {
+                let done = crate::tmux::tmux_command().args(args).status().unwrap();
+                assert!(done.success(), "{case}: {args:?}");
+            };
+            tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let pane = only_pane_id(session.name());
+            let painted = screen.lines().last().unwrap().trim();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(50).unwrap().contains(painted) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: never painted"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if dead {
+                tmux(&["set-option", "-p", "-t", &pane, "remain-on-exit", "on"]);
+                tmux(&["send-keys", "-t", &pane, "C-d"]);
+                wait_for_pane_dead(&pane);
+            }
+            crate::tmux::refresh_session_cache();
+
+            let raw = session.capture_pane(50).unwrap();
+            let captured = captured_status("default", &inst, &session, &raw, 50);
+            inst.update_status_with_metadata(None, Some(session.name()));
+            assert_eq!((inst.status, captured), (want, want), "{case}: {raw}");
         }
     }
+}
+
+#[cfg(test)]
+mod wait_decision_tests {
+    use super::is_terminated;
+    use crate::session::{
+        LastError, Status, TmuxAbsence, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+        TMUX_SESSION_GONE_LEAD,
+    };
 
     #[test]
     fn only_confirmed_absence_is_termination() {
@@ -3653,115 +3329,13 @@ mod wait_decision_tests {
             );
         }
     }
-
-    #[test]
-    fn adopt_stored_sees_a_launch_commit_and_keeps_detection_state() {
-        let now = crate::time::Timestamp::now();
-        let mut live = Instance::new("t", "/p");
-        live.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Launch,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            now,
-        )
-        .unwrap();
-        live.status = Status::Starting;
-        live.detection.pending = Some(Status::Idle);
-        assert!(live.has_fresh_launch_reservation(now));
-
-        let mut stored = live.clone();
-        stored.lifecycle_generation += 1;
-        stored.lifecycle_reservation = None;
-        stored.detection.pending = None;
-        stored.source_profile = "original".into();
-
-        let adopted = adopt_stored(&live, stored).unwrap();
-        assert!(!adopted.has_fresh_launch_reservation(now));
-        assert_eq!(adopted.detection.pending, Some(Status::Idle));
-        let mut converted = adopted;
-        converted.view = crate::session::View::Structured;
-        assert!(adopt_stored(&live, converted).is_err());
-    }
-}
-
-#[cfg(test)]
-mod account_swap_tests {
-    use crate::daemon::{ApiErrorCode, DaemonClientError};
-    use axum::http::StatusCode;
-
-    #[test]
-    fn a_refused_swap_is_explained_without_a_response_body() {
-        // The Unix and authenticated transports never retain a body, only the typed code.
-        let error = DaemonClientError::Status {
-            status: StatusCode::CONFLICT,
-            code: Some(ApiErrorCode::AccountSwapUnavailable),
-            body: String::new(),
-            truncated: false,
-        };
-        let message = error.to_string();
-        assert!(message.contains("nothing changed"), "{message}");
-        assert!(message.contains("agent_config_dir"), "{message}");
-    }
 }
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, restore_refusal, row_from_snapshot};
-    use crate::daemon::RUNTIME_PROTOCOL_VERSION;
-    use crate::daemon::{ApiErrorCode, SessionResponse};
-    use crate::server::api::{api_error_with_code_header, start_blocked_response};
-    use crate::session::StartBlocked;
-    use axum::{
-        extract::Path,
-        routing::{get, post},
-        Json, Router,
-    };
-
-    #[tokio::test]
-    async fn set_base_ambiguous_http_errors_omit_the_response_body() {
-        use crate::daemon::{RuntimeCursor, SetBaseBody};
-        let app = Router::new().route(
-            "/api/sessions/{status}/diff-base",
-            post(|Path(status): Path<u16>| async move {
-                (
-                    axum::http::StatusCode::from_u16(status).unwrap(),
-                    "upstream response detail",
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-        let body = SetBaseBody {
-            profile: "main".into(),
-            identifier: "id".into(),
-            selected_repo: None,
-            base_branch: None,
-            repo: None,
-            expected_generation: None,
-        };
-        for id in ["303", "408", "502", "504"] {
-            let result = client
-                .set_base(
-                    id,
-                    &body,
-                    &RuntimeCursor {
-                        epoch: "epoch".into(),
-                        revision: 1,
-                    },
-                    0,
-                )
-                .await;
-            let Err(error) = result else {
-                panic!("ambiguous HTTP status cannot acknowledge a commit");
-            };
-            let rendered = format!("{:#}", super::set_base_error(error, &body));
-            assert!(rendered.contains("check the session before running the command again"));
-            assert!(rendered.contains(id));
-            assert!(!rendered.contains("upstream response detail"));
-        }
-        server.abort();
-    }
+    use super::{pick_trashed, row_from_snapshot};
+    use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
+    use axum::{routing::get, Json, Router};
 
     #[test]
     fn restore_resolves_only_trashed_rows() {
@@ -3776,54 +3350,6 @@ mod daemon_route_tests {
         assert_eq!(pick_trashed(&rows, "same").unwrap().id, "gone1");
         let error = pick_trashed(&rows, "live1").unwrap_err();
         assert_eq!(error.to_string(), "No trashed session matching 'live1'");
-    }
-
-    /// Drives the real client against the refusals the daemon emits for these routes.
-    #[tokio::test]
-    async fn refusals_survive_the_real_client() {
-        let app = Router::new().route(
-            "/api/sessions/{id}/restore",
-            post(|Path(id): Path<String>| async move {
-                match id.as_str() {
-                    "archived" => start_blocked_response(StartBlocked::Archived),
-                    "trashed" => start_blocked_response(StartBlocked::Trashed),
-                    "worktree" => api_error_with_code_header(
-                        ApiErrorCode::WorktreeRestoreFailed,
-                        "Could not restore the worktree: path is occupied",
-                    ),
-                    "snooze" => api_error_with_code_header(
-                        ApiErrorCode::InvalidSnoozeDuration,
-                        "snooze duration must be between 1 and 43200 minutes (got 0)",
-                    ),
-                    _ => api_error_with_code_header(ApiErrorCode::LifecycleLocked, "busy"),
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-
-        for (id, expected) in [
-            ("archived", "session is archived; unarchive it first"),
-            ("trashed", "session is in trash; restore it first"),
-            (
-                "worktree",
-                "Could not restore the worktree: path is occupied",
-            ),
-        ] {
-            let error = client.restore_session(id, "epoch").await.unwrap_err();
-            assert_eq!(restore_refusal(error).to_string(), expected);
-        }
-        let error = client.restore_session("snooze", "epoch").await.unwrap_err();
-        assert_eq!(
-            super::refusal(error).to_string(),
-            "session.snooze_duration_minutes could not be read from the profile config or is \
-             outside 1..43200; fix the config or pass --minutes"
-        );
-        let error = client.restore_session("busy", "epoch").await.unwrap_err();
-        assert!(restore_refusal(error).to_string().contains("busy"));
-        server.abort();
     }
 
     #[tokio::test]
@@ -3869,29 +3395,5 @@ mod daemon_route_tests {
         let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
         assert!(result.is_err());
         server.abort();
-    }
-}
-
-#[cfg(test)]
-mod structured_import_refusal_tests {
-    use super::structured_import_refusal;
-    use crate::acp::resolved_agent::AcpAgentSource;
-    use crate::acp::AgentRegistry;
-
-    #[test]
-    fn structured_import_is_refused_only_for_a_takeover() {
-        let fresh = || {
-            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
-                Vec::new(),
-            ))
-        };
-        assert!(structured_import_refusal(&fresh()).is_none());
-
-        let mut takeover = fresh();
-        takeover.agents.remove("claude-code");
-        takeover.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
-            plugin_id: "p".into(),
-        };
-        assert!(structured_import_refusal(&takeover).is_some());
     }
 }

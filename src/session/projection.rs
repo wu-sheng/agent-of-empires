@@ -7,7 +7,7 @@ use crate::time::Timestamp;
 
 use super::{Instance, SessionBucket, Status, WorkspaceRepo, WorktreeInfo};
 
-pub(crate) struct SessionProjection<'a> {
+pub struct SessionProjection<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub project_path: &'a str,
@@ -22,9 +22,12 @@ pub(crate) struct SessionProjection<'a> {
     pub created_at: Timestamp,
     pub last_accessed_at: Option<Timestamp>,
     pub idle_entered_at: Option<Timestamp>,
+    pub last_idle_at: Option<Timestamp>,
     pub last_error: Option<&'a str>,
+    pub last_error_evidence: Option<super::OperationErrorEvidence>,
     pub archived_at: Option<Timestamp>,
     pub ignored_at: Option<Timestamp>,
+    pub hidden_at: Option<Timestamp>,
     pub trashed_at: Option<Timestamp>,
     pub active_snoozed_until: Option<Timestamp>,
     pub pinned_at: Option<Timestamp>,
@@ -37,7 +40,7 @@ pub(crate) struct SessionProjection<'a> {
 }
 
 impl<'a> SessionProjection<'a> {
-    pub(crate) fn new(inst: &'a Instance, profile: &'a str) -> Self {
+    pub fn new(inst: &'a Instance, profile: &'a str) -> Self {
         Self {
             id: &inst.id,
             title: &inst.title,
@@ -51,9 +54,12 @@ impl<'a> SessionProjection<'a> {
             created_at: inst.created_at,
             last_accessed_at: inst.last_accessed_at,
             idle_entered_at: inst.idle_entered_at,
+            last_idle_at: inst.last_idle_at,
             last_error: inst.last_error.as_deref(),
+            last_error_evidence: inst.last_error_evidence,
             archived_at: inst.archived_at,
             ignored_at: inst.ignored_at,
+            hidden_at: inst.hidden_at,
             trashed_at: inst.trashed_at,
             active_snoozed_until: inst.active_snoozed_until(),
             pinned_at: inst.pinned_at,
@@ -66,7 +72,7 @@ impl<'a> SessionProjection<'a> {
         }
     }
 
-    pub(crate) fn has_managed_worktree(&self) -> bool {
+    pub fn has_managed_worktree(&self) -> bool {
         self.worktree
             .is_some_and(|worktree| worktree.managed_by_aoe)
     }

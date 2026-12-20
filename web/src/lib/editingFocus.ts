@@ -11,9 +11,42 @@ export function raisesKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
-/** A soft keyboard is only up for a focused editable; an iframe's focus is inside it, so it may be one. */
+/** Whether focus can return to `el`. On a touch screen a text field would bring the keyboard up, so it stays out. */
+export function canTakeFocusBack(el: Element | null): el is HTMLElement {
+  return (
+    el instanceof HTMLElement &&
+    el.isConnected &&
+    !el.closest("[inert]") &&
+    !(el as HTMLButtonElement).disabled &&
+    !(window.matchMedia?.("(pointer: coarse)").matches && raisesKeyboard(el))
+  );
+}
+
+/** The same typing test `useKeyboardShortcuts` uses for bare keys. */
+export function isShortcutInput(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable ||
+      !!target.closest("[data-no-bare-shortcuts]"))
+  );
+}
+
+// null until a plugin page reports; false only after it says its focus is not a text field.
+let pluginPageKeyboard: boolean | null = null;
+
+export function setPluginPageTextFocused(keyboard: boolean | null) {
+  pluginPageKeyboard = keyboard;
+}
+
+/** A soft keyboard is up for a focused editable. A plugin page reports its own; any other iframe may have one. */
 export function mayHaveSoftKeyboard(el: Element | null): boolean {
-  return el instanceof HTMLIFrameElement || raisesKeyboard(el);
+  if (el instanceof HTMLIFrameElement) {
+    return !(el.hasAttribute("data-aoe-plugin-page") && pluginPageKeyboard === false);
+  }
+  return raisesKeyboard(el);
 }
 
 export function markIosStandalone(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {

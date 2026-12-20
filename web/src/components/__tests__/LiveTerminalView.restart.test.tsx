@@ -32,6 +32,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
     ensureSession,
     ensureTerminal,
     pasteImage: pasteImage.mockImplementation(actual.pasteImage),
+    PasteImageError: actual.PasteImageError,
     isStartRefusal: () => false,
     reportTelemetrySeen,
   };

@@ -4,9 +4,9 @@
 use super::*;
 
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
-pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
+pub const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-pub(crate) fn generate_id() -> String {
+pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
 
@@ -25,6 +25,7 @@ impl Instance {
             group_path: String::new(),
             parent_session_id: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -34,26 +35,33 @@ impl Instance {
             created_at: Timestamp::now(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
             snoozed_until: None,
             unread: false,
             idle_dormant_since: None,
             pinned_at: None,
+            account_pinned: false,
             trashed_at: None,
             failed_purge: None,
             trash_lifecycle_id: None,
             pre_trash_project_path: None,
             lifecycle_reservation: None,
             terminal_handoff: None,
+            pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,
+            first_turn_handoff: None,
+            first_turn_handoff_baseline: None,
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
+            prompt_receipts: None,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
@@ -116,10 +124,13 @@ impl Instance {
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
             capture_started_at: None,
+            unproven_native_birth_generation: None,
+            native_birth_checkpoint: None,
             launch_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
+            last_error_evidence: None,
             last_error: LastError::default(),
             capture_poller: Default::default(),
             retroactive_capture_excludes: HashSet::new(),
@@ -230,7 +241,7 @@ impl Instance {
 
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
     /// Resolves config only for a non-claude tool paired with a claude agent.
-    pub(crate) fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
+    pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
         crate::agents::acp_transcript_cli_resumable(
             &self.execution_identity_name(acp_agent),
             acp_agent,
@@ -238,7 +249,7 @@ impl Instance {
     }
 
     /// As [`Self::acp_transcript_cli_resumable`], with the caller's resolved `config`.
-    pub(crate) fn acp_transcript_cli_resumable_with(
+    pub fn acp_transcript_cli_resumable_with(
         &self,
         acp_agent: &str,
         config: &crate::session::config::SessionConfig,
@@ -264,7 +275,7 @@ impl Instance {
 
     /// The ACP agent a structured switch launches; resolves config at the repo
     /// only for a custom tool.
-    pub(crate) fn effective_acp_agent(&self) -> String {
+    pub fn effective_acp_agent(&self) -> String {
         self.effective_acp_agent_with(|| {
             crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                 &self.effective_profile(),
@@ -276,7 +287,7 @@ impl Instance {
 
     /// Mirrors `pick_agent_for_tool` minus the live registry and default-agent
     /// fallback. `session` runs only for a custom tool.
-    pub(crate) fn effective_acp_agent_with<
+    pub fn effective_acp_agent_with<
         C: std::borrow::Borrow<crate::session::config::SessionConfig>,
     >(
         &self,
@@ -306,7 +317,7 @@ impl Instance {
 
     /// Name of the native agent this session executes as, so a custom tool with
     /// `agent_execution_as = "claude"` counts as claude. Falls back to the tool.
-    pub(crate) fn execution_identity_name(&self, acp_agent: &str) -> String {
+    pub fn execution_identity_name(&self, acp_agent: &str) -> String {
         if self.tool == "claude" || !matches!(acp_agent, "claude" | "claude-code") {
             return self.tool.clone();
         }
@@ -314,7 +325,7 @@ impl Instance {
             .map_or_else(|| self.tool.clone(), |agent| agent.name.to_string())
     }
 
-    pub(crate) fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    pub fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         if !self.may_be_declared() {
             return None;
         }
@@ -327,7 +338,7 @@ impl Instance {
     }
 
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
-    pub(crate) fn declared_agent_in(
+    pub fn declared_agent_in(
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
@@ -357,7 +368,7 @@ impl Instance {
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
-    fn may_be_declared(&self) -> bool {
+    pub(crate) fn may_be_declared(&self) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
             && crate::plugin::agent_integration::registry_declares(
                 &crate::plugin::registry(),
@@ -371,7 +382,7 @@ impl Instance {
     /// effective identity rules out a custom wrapper, command override, stored
     /// command or ambiguous claim first, so those keep the built-in table's
     /// pace for their tool instead of inheriting another program's delay.
-    pub(crate) fn send_keys_enter_delay(&self) -> u64 {
+    pub fn send_keys_enter_delay(&self) -> u64 {
         let declared = self.declared_agent().and_then(|agent| {
             agent
                 .contribution()
@@ -388,7 +399,7 @@ impl Instance {
     /// A custom wrapper, command override, stored command, retained native
     /// execution or ambiguous claim keeps the built-in table's markers for its
     /// tool. An unknown agent's list is empty, which refuses automatic input.
-    pub(crate) fn ready_markers(&self) -> Vec<String> {
+    pub fn ready_markers(&self) -> Vec<String> {
         let declared = self.declared_agent().and_then(|agent| {
             agent.with_definition(|definition| {
                 definition
@@ -414,7 +425,7 @@ impl Instance {
     /// stored command or ambiguous claim declares nothing and the host's own
     /// blocker rules decide. A built-in agent declares none here either; its
     /// dialogs stay in the host's own blocker rules.
-    pub(crate) fn blocked_markers(&self) -> Vec<String> {
+    pub fn blocked_markers(&self) -> Vec<String> {
         self.declared_agent()
             .and_then(|agent| {
                 agent.contribution().launch.as_ref().map(|launch| {
@@ -432,12 +443,12 @@ impl Instance {
     /// built-in binary, or the command its declaration names. A wrapper or an
     /// override is something else, so automatic input cannot expect the agent's
     /// input box behind it.
-    pub(crate) fn launches_agent_itself(&self) -> bool {
+    pub fn launches_agent_itself(&self) -> bool {
         self.launches_agent_itself_with(|| self.declared_agent())
     }
 
     /// As [`Self::launches_agent_itself`], with the caller's declaration lookup.
-    pub(crate) fn launches_agent_itself_with(
+    pub fn launches_agent_itself_with(
         &self,
         declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
@@ -875,7 +886,7 @@ impl Instance {
     ///
     /// The declared directory wins over the agent's config-dir environment
     /// variable wherever both could answer, the precedence
-    /// [`crate::hooks::trust_host_project`] applies: the setting exists for a
+    /// [`crate::hooks::declared_trust_path`] applies: the setting exists for a
     /// wrapper that exports that variable itself, which happens after AoE has
     /// handed the launch its environment, so AoE never sees it.
     ///
@@ -941,11 +952,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn is_managed_capture_peer(
-        &self,
-        current_id: &str,
-        is_current_profile: bool,
-    ) -> bool {
+    pub fn is_managed_capture_peer(&self, current_id: &str, is_current_profile: bool) -> bool {
         !(is_current_profile && self.id == current_id)
             && self.is_sandboxed()
             && self.archived_at.is_none()
@@ -953,7 +960,7 @@ impl Instance {
             && !matches!(self.status, Status::Stopped | Status::Deleting)
     }
 
-    pub(crate) fn managed_capture_store_conflicts(
+    pub fn managed_capture_store_conflicts(
         &self,
         backend: crate::agents::SessionCaptureBackend,
         current_store: &Path,
@@ -994,6 +1001,19 @@ impl Instance {
 
     pub fn is_sandboxed(&self) -> bool {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
+    }
+
+    /// Whether launch marks the folder trusted: always in a sandbox, and on the
+    /// host while the profile's `pre_trust_agent_folders` is on. Read when the
+    /// dialog shows, so pre-trust turned on after a host launch counts as a refused
+    /// write that the Daemon log has no reason for.
+    pub fn pre_trust_in_effect(&self) -> bool {
+        self.is_sandboxed()
+            || crate::session::config::profile_config::resolve_config_or_warn(
+                &self.effective_profile(),
+            )
+            .session
+            .pre_trust_agent_folders
     }
 
     /// The repo this session groups under: the worktree's main repo when
@@ -1042,7 +1062,7 @@ impl Instance {
     }
 
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
-    pub(crate) fn terminal_keep_context_state(
+    pub fn terminal_keep_context_state(
         &self,
         worker: Option<&ExecutionBinding>,
     ) -> Result<ConversationState> {
@@ -1085,7 +1105,7 @@ impl Instance {
         })
     }
 
-    pub(crate) fn selected_claude_conversation(&self) -> Option<(&str, &ExecutionBinding)> {
+    pub fn selected_claude_conversation(&self) -> Option<(&str, &ExecutionBinding)> {
         if self.is_sandboxed() || matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
             return None;
         }
@@ -1099,9 +1119,7 @@ impl Instance {
     }
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
-    pub(crate) fn selected_claude_store_pin(
-        &self,
-    ) -> Option<crate::session::capture::ClaudeStorePin> {
+    pub fn selected_claude_store_pin(&self) -> Option<crate::session::capture::ClaudeStorePin> {
         let (_, execution) = self.selected_claude_conversation()?;
         let mut pin = crate::session::capture::ClaudeStorePin::of(execution)?;
         if pin.exported_default_store.is_none() {
@@ -1122,15 +1140,33 @@ impl Instance {
         Some(pin)
     }
 
+    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// when that can't be told.
+    pub fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+        if self.is_sandboxed() {
+            return crate::session::capture::claude_transcript_lookup_in(
+                &self.sandbox_capture_store_dir()?,
+                &self.container_workdir(),
+                sid,
+            );
+        }
+        let pin = self.selected_claude_store_pin();
+        crate::session::capture::claude_host_transcript_lookup(
+            &self.project_path,
+            sid,
+            &self.resolved_host_environment(),
+            pin.as_ref()
+                .map(|pin| pin.store.as_path())
+                .or(self.declared_agent_config_dir_for(&self.tool).as_deref()),
+        )
+    }
+
     /// Attest the store route an observed launch applied onto both bindings
     /// this session persists (#4127). A resume carries whichever of them its
     /// intent adopted, and a sandboxed session routes to an isolated store the
     /// host's Claude namespace says nothing about, so it attests nothing.
     /// Idempotent: the second call finds the marker written and returns false.
-    pub(crate) fn attest_launch_default_store(
-        &mut self,
-        observed: Option<&ExecutionBinding>,
-    ) -> bool {
+    pub fn attest_launch_default_store(&mut self, observed: Option<&ExecutionBinding>) -> bool {
         if self.is_sandboxed() {
             return false;
         }
@@ -1152,7 +1188,7 @@ impl Instance {
 
     /// Persist the store a worker observed for the ACP id it was just assigned,
     /// so a dormant session can still prove it at the next terminal switch.
-    pub(crate) fn record_observed_acp_store(
+    pub fn record_observed_acp_store(
         &mut self,
         sid: &str,
         observed: Option<&ExecutionBinding>,
@@ -1225,7 +1261,7 @@ impl Instance {
 
 /// Resolve a built-in from the instance's stored alias or its profile registry.
 /// The stored value wins; legacy rows with no value consult the live registry.
-pub(crate) fn resolved_agent_for(
+pub fn resolved_agent_for(
     profile: &str,
     tool: &str,
     detect_as: &str,
@@ -1260,145 +1296,6 @@ mod tests {
         assert!(inst.acp_transcript_cli_resumable("claude"));
         assert!(inst.acp_transcript_cli_resumable("claude-code"));
         assert!(!inst.acp_transcript_cli_resumable("codex"));
-    }
-
-    /// A custom tool whose command runs claude directly needs no declaration.
-    #[test]
-    #[serial_test::serial]
-    fn custom_tool_running_claude_directly_is_transcript_resumable() {
-        let home = tempfile::tempdir().unwrap();
-        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
-        const PROFILE: &str = "custom-claude-direct-test";
-        let mut inst = Instance::new("custom", home.path().join("project").to_str().unwrap());
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "my-claude".to_string();
-        inst.command = "corp-wrapper --serve".to_string();
-        assert!(!inst.acp_transcript_cli_resumable("claude"));
-
-        inst.command = "claude --model sonnet".to_string();
-        assert!(inst.acp_transcript_cli_resumable("claude"));
-        assert!(!inst.acp_transcript_cli_resumable("codex"));
-    }
-
-    /// The declaration lookup honors the caller's config instead of resolving
-    /// repository config again, so list rows sharing one cached config stay consistent.
-    #[test]
-    #[serial_test::serial]
-    fn declared_agent_in_uses_the_passed_config() {
-        let home = tempfile::tempdir().unwrap();
-        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let manifest = r#"
-id = "acme.wrapped-provider"
-name = "Integration test"
-version = "1.0.0"
-api_version = 19
-capabilities = ["session.integration"]
-
-[[agent_integrations]]
-tool = "wrapped-tool"
-command = "wrapped-tool"
-provider_versions = ["^18"]
-replies = true
-
-[[agent_integrations]]
-tool = "bare-tool"
-command = "claude"
-provider_versions = ["^18"]
-replies = true
-"#;
-        let dir = crate::plugin::plugins_dir()
-            .unwrap()
-            .join("acme.wrapped-provider");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-        crate::session::update_config(|config| {
-            config.plugins.insert(
-                "acme.wrapped-provider".into(),
-                crate::session::PluginConfig {
-                    grant: Some(crate::session::CapabilityGrant {
-                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
-                            manifest.as_bytes(),
-                        ),
-                        capabilities: vec!["session.integration".into()],
-                        env_policy: None,
-                        granted_at: crate::time::Timestamp::now(),
-                    }),
-                    ..Default::default()
-                },
-            );
-        })
-        .unwrap();
-        crate::plugin::reload_registry();
-
-        let mut inst = Instance::new("declared", home.path().join("project").to_str().unwrap());
-        inst.tool = "wrapped-tool".to_string();
-        inst.command = "wrapped-tool".to_string();
-        assert!(inst.declared_agent().is_some());
-
-        let mut overridden = crate::session::config::SessionConfig::default();
-        overridden
-            .agent_command_override
-            .insert("wrapped-tool".into(), "other --serve".into());
-        let default = crate::session::config::SessionConfig::default();
-        assert!(inst.declared_agent_in(&default).is_some());
-        assert!(inst.declared_agent_in(&overridden).is_none());
-
-        // The resumability preview follows the passed config, not the one on disk.
-        overridden
-            .agent_execution_as
-            .insert("wrapped-tool".into(), "claude".into());
-        overridden.agent_config_dir.insert(
-            "wrapped-tool".into(),
-            home.path().join(".claude").to_str().unwrap().into(),
-        );
-        assert!(!inst.acp_transcript_cli_resumable_with("claude", &default));
-        assert!(inst.acp_transcript_cli_resumable_with("claude", &overridden));
-
-        // An empty command takes its fallback from the passed config: a disk declaration
-        // of `claude` must not leak in once the passed config shadows it.
-        let mut bare = Instance::new("bare", home.path().join("project").to_str().unwrap());
-        bare.tool = "bare-tool".to_string();
-        assert!(bare.declared_agent().is_some());
-        let mut shadowed = crate::session::config::SessionConfig::default();
-        shadowed
-            .agent_command_override
-            .insert("bare-tool".into(), "other --serve".into());
-        assert!(!bare.acp_transcript_cli_resumable_with("claude", &shadowed));
-    }
-
-    /// The switch previews resolve the same ACP target as the daemon launch.
-    #[test]
-    #[serial_test::serial]
-    fn wrapper_inheriting_claude_previews_as_resumable() {
-        let home = tempfile::tempdir().unwrap();
-        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
-        const PROFILE: &str = "effective-acp-agent-test";
-        let mut inst = Instance::new("custom", home.path().join("project").to_str().unwrap());
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "corp-claude".to_string();
-        inst.command = "corp-wrapper --serve".to_string();
-        declare_execution_aliases(PROFILE, &[("corp-claude", "claude")], home.path());
-        let path =
-            crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
-        let mut config: toml::Table =
-            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        config["session"].as_table_mut().unwrap().insert(
-            "agent_detect_as".into(),
-            toml::Value::Table(toml::Table::from_iter([(
-                "corp-claude".into(),
-                toml::Value::String("claude".into()),
-            )])),
-        );
-        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-
-        assert_eq!(inst.effective_acp_agent(), "claude");
-        assert!(inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
-
-        inst.agent_name = Some("codex".to_string());
-        assert_eq!(inst.effective_acp_agent(), "codex");
-        assert!(!inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
     }
 
     /// A session stored with the fallback's own command keeps its capture after
@@ -1439,50 +1336,12 @@ replies = true
         assert_eq!(context, crate::agents::SessionCaptureContext::PaneScoped);
     }
 
-    /// A wrapper whose bare command is another native agent's binary is not a
-    /// bare wrapper of its own tool. The bundled definitions count: `omp` left
-    /// the native table, and a wrapper naming it must not become a `claude`
-    /// selector just because only `AGENTS` was searched.
-    #[test]
-    fn a_bare_command_naming_the_bundled_omp_binary_is_not_this_tool() {
-        let mut inst = Instance::new("claude", "/tmp");
-        inst.command = "omp".into();
-        assert!(inst.legacy_default_selector_agent().is_none());
-
-        inst.command = "claude".into();
-        assert!(
-            inst.legacy_default_selector_agent().is_some(),
-            "a bare native wrapper keeps its selector"
-        );
-    }
-
     fn take_over_claude() {
         crate::session::test_support::install_agent_plugin(
             "aoe.claude",
             "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
         );
         assert!(crate::agents::get_agent("claude").is_none());
-    }
-
-    /// A takeover hides `claude` from listings, but a retained `claude` row keeps
-    /// its identity; a declared `claude-next` row never gains it.
-    #[test]
-    #[serial_test::serial]
-    fn a_takeover_keeps_the_selector_identity_of_a_retained_native_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        take_over_claude();
-
-        for (command, retained) in [("claude", true), ("claude-next", false)] {
-            let mut inst = Instance::new("claude", "/tmp");
-            inst.command = command.into();
-            assert_eq!(
-                inst.legacy_default_selector_agent().is_some(),
-                retained,
-                "{command}"
-            );
-        }
     }
 
     /// The capture-store guard resolves a retained `claude` peer during a takeover.
@@ -1520,62 +1379,6 @@ replies = true
         }
     }
 
-    /// A retained native `claude` row still launches the agent itself during a
-    /// takeover, as does the declared command; a wrapper does not.
-    #[test]
-    #[serial_test::serial]
-    fn a_takeover_keeps_a_retained_native_row_launching_the_agent_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        take_over_claude();
-
-        for (command, itself) in [
-            ("", true),
-            ("claude", true),
-            ("claude-next", true),
-            ("claude-wrapper", false),
-            ("env X=1 claude", false),
-        ] {
-            let mut inst = Instance::new("claude", "/tmp");
-            inst.command = command.into();
-            assert_eq!(inst.launches_agent_itself(), itself, "{command:?}");
-        }
-    }
-
-    /// An owning declaration's marker list is final, empty included; a retained
-    /// native row keeps the native table.
-    #[test]
-    #[serial_test::serial]
-    fn a_takeover_declaration_owns_its_ready_markers() {
-        let dir = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        let native: Vec<String> = crate::agents::ready_markers("claude")
-            .iter()
-            .map(|marker| marker.to_lowercase())
-            .collect();
-        assert!(!native.is_empty());
-        let markers = |command: &str| {
-            let mut inst = Instance::new("claude", "/tmp");
-            inst.command = command.into();
-            inst.ready_markers()
-        };
-
-        take_over_claude();
-        assert!(markers("claude-next").is_empty());
-        assert!(markers("").is_empty());
-        assert_eq!(markers("claude"), native);
-        assert_eq!(markers("claude-wrapper"), native);
-
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 31\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\nready_markers = [\"Next Ready\"]\n",
-        );
-        assert_eq!(markers("claude-next"), ["next ready"]);
-        assert_eq!(markers("claude"), native);
-    }
-
     fn worktree(main_repo_path: &str) -> WorktreeInfo {
         WorktreeInfo {
             branch: "feature/abc".to_string(),
@@ -1584,96 +1387,6 @@ replies = true
             created_at: Timestamp::now(),
             base_branch: None,
         }
-    }
-
-    #[test]
-    fn terminal_keep_context_state_carries_asserted_native_binding() {
-        let mut inst = Instance::new("claude", "/tmp");
-        inst.view = View::Structured;
-        inst.acp_session_id = Some("sid-abc".to_string());
-        let binding = ConversationBinding {
-            session_id: "sid-abc".into(),
-            execution: Some(ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec!["/tmp/claude-store".into()],
-                configuration: Vec::new(),
-                cwd: "/tmp".into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            }),
-            provenance: ConversationProvenance::Asserted,
-            transcript_path: None,
-        };
-        inst.resume_intent = ResumeIntent::Use("sid-abc".into());
-        inst.resume_binding = Some(binding.clone());
-
-        let planned = inst.terminal_keep_context_state(None).unwrap();
-
-        assert_eq!(planned.binding.as_ref(), Some(&binding));
-        assert_eq!(planned.resume_binding.as_ref(), Some(&binding));
-        assert_eq!(planned.session_id.as_deref(), Some("sid-abc"));
-        assert_eq!(planned.intent, ResumeIntent::Use("sid-abc".to_string()));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn terminal_keep_context_state_refuses_unproved_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let mut inst = Instance::new("claude-unproved", "/tmp");
-        inst.view = View::Structured;
-        inst.acp_session_id = Some("sid-abc".into());
-
-        assert!(inst.terminal_keep_context_state(None).is_err());
-    }
-
-    /// A legacy binding carries no route marker, and the marker it would be
-    /// given is a guess about the configuration as it stands right now. It
-    /// stays derived at every read instead, so a reconfigured alias is
-    /// observed rather than frozen into the row.
-    #[test]
-    #[serial_test::serial]
-    fn legacy_claude_default_binding_derives_implicit_routing_without_freezing_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let sid = "11111111-1111-4111-8111-111111111111";
-        let mut inst = Instance::new("legacy-acp-default", temp.path().to_str().unwrap());
-        inst.tool = "claude".into();
-        inst.resume_intent = ResumeIntent::Use(sid.into());
-        inst.resume_binding = Some(ConversationBinding {
-            session_id: sid.into(),
-            execution: Some(ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec![temp.path().join(".claude")],
-                configuration: Vec::new(),
-                cwd: temp.path().to_path_buf(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            }),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-
-        assert_eq!(
-            inst.selected_claude_store_pin()
-                .unwrap()
-                .exported_default_store,
-            Some(false)
-        );
-        assert_eq!(
-            inst.resume_binding
-                .as_ref()
-                .unwrap()
-                .execution
-                .as_ref()
-                .unwrap()
-                .exported_default_store,
-            None,
-            "the derived route must not be persisted into the binding"
-        );
     }
 
     #[test]
@@ -1735,59 +1448,6 @@ replies = true
                 .unwrap()
                 .exported_default_store,
             Some(false)
-        );
-    }
-
-    /// The ambient `CLAUDE_CONFIG_DIR` names the default store exactly like a
-    /// declared alias does, and a legacy binding is re-derived against it: a
-    /// wrapper that exports `<home>/.claude` has selected that store, so
-    /// dropping the export on the next read would route the conversation into
-    /// the bare one.
-    #[test]
-    #[serial_test::serial]
-    fn ambient_default_store_derives_exported_routing() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let default = temp.path().join(".claude");
-        let sid = "11111111-1111-4111-8111-111111111111";
-        let mut inst = Instance::new("ambient-acp-default", temp.path().to_str().unwrap());
-        inst.tool = "claude".into();
-        inst.resume_intent = ResumeIntent::Use(sid.into());
-        inst.resume_binding = Some(ConversationBinding {
-            session_id: sid.into(),
-            execution: Some(ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec![default.clone()],
-                configuration: Vec::new(),
-                cwd: temp.path().to_path_buf(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            }),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            "CLAUDE_CONFIG_DIR",
-            default.as_os_str(),
-        )]);
-        assert_eq!(
-            inst.selected_claude_store_pin()
-                .unwrap()
-                .exported_default_store,
-            Some(true)
-        );
-        assert_eq!(
-            inst.resume_binding
-                .as_ref()
-                .unwrap()
-                .execution
-                .as_ref()
-                .unwrap()
-                .exported_default_store,
-            None,
-            "the derived route must not be persisted into the binding"
         );
     }
 
@@ -1957,65 +1617,6 @@ replies = true
     }
 
     #[test]
-    fn claude_hook_publisher_proof_respects_hook_disabling_argv() {
-        let cases = [
-            ("", true),
-            ("--model opus", true),
-            ("--setting-sources user", true),
-            ("--setting-sources=project,user", true),
-            ("--safe-mode", false),
-            ("--bare", false),
-            ("--setting-sources project", false),
-            ("--setting-sources=user --setting-sources project", false),
-            (
-                "--setting-sources=project --setting-sources local,user",
-                true,
-            ),
-            ("--setting-sources", false),
-        ];
-        for (args, expected) in cases {
-            let mut inst = Instance::new("claude", "/tmp/x");
-            inst.tool = "claude".to_string();
-            inst.extra_args = args.to_string();
-            assert_eq!(
-                inst.hook_session_publisher_allowed_by_argv(),
-                expected,
-                "args={args:?}"
-            );
-        }
-    }
-    #[test]
-    #[serial_test::serial]
-    fn handoff_accepts_a_session_home_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _config_dir = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _claude = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "claude",
-            "#!/bin/sh\nexit 0\n",
-        );
-        let session_home = temp.path().join("agent-home");
-        let mut inst = Instance::new("claude-session-home", "/tmp");
-        inst.pending_host_env = vec![("HOME".into(), session_home.display().to_string())];
-        inst.view = View::Structured;
-        inst.acp_session_id = Some("sid-abc".to_string());
-
-        let worker = inst.resolve_native_execution(None).unwrap().binding;
-        let planned = inst.terminal_keep_context_state(Some(&worker)).unwrap();
-
-        assert_eq!(
-            planned
-                .binding
-                .as_ref()
-                .and_then(|binding| binding.execution.as_ref())
-                .and_then(|execution| execution.stores.first())
-                .map(std::path::PathBuf::as_path),
-            Some(path_identity(&session_home.join(".claude")).as_path())
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn handoff_uses_the_persisted_observed_store_only_while_its_transcript_exists() {
         let temp = tempfile::tempdir().unwrap();
@@ -2050,31 +1651,6 @@ replies = true
         assert_eq!(planned.session_id.as_deref(), Some("sid-abc"));
 
         inst.acp_session_id = Some("sid-new".to_string());
-        assert!(inst.terminal_keep_context_state(None).is_err());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn handoff_refuses_a_store_the_worker_never_wrote() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "handoff-declared-store";
-        let path =
-            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            format!(
-                "[session.agent_config_dir]\nclaude = {:?}\n",
-                temp.path().join("declared-claude").to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        let mut inst = Instance::new("claude-declared", "/tmp");
-        inst.source_profile = profile.into();
-        inst.view = View::Structured;
-        inst.acp_session_id = Some("sid-abc".to_string());
-
         assert!(inst.terminal_keep_context_state(None).is_err());
     }
 

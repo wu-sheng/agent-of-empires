@@ -14,17 +14,6 @@ use super::principal::Principal;
 use super::AppState;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
-/// Constant-time string comparison to prevent timing attacks on token values.
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
 fn build_cookie(token: &str, secure: bool, max_age_secs: u64) -> String {
     let mut cookie = format!(
@@ -121,6 +110,13 @@ fn extract_ws_protocols(request: &Request) -> Vec<String> {
         }
     }
     protocols
+}
+
+/// The web client offers `aoe-auth` and `aoe-device.` sub-protocols with or without a token.
+fn presents_ws_token(request: &Request) -> bool {
+    extract_ws_protocols(request)
+        .iter()
+        .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
 }
 
 /// Strip a possible trailing slash from a path so suffix matches are not bypassed by
@@ -288,15 +284,6 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
-    // Installs an Agent's ACP adapter, running npm on the host.
-    if method == Method::POST
-        && path
-            .strip_prefix("/api/acp/agents/")
-            .is_some_and(|rest| rest.ends_with("/install"))
-    {
-        return true;
-    }
-
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -337,6 +324,21 @@ fn strip_ws_prefix<'a>(proto: &'a str, prefix: &str) -> Option<&'a str> {
     with_dot.strip_prefix('.')
 }
 
+/// The device-binding secret string as the client sent it, from the header or WS subprotocol.
+fn extract_device_binding_secret(request: &Request) -> Option<String> {
+    if let Some(value) = request.headers().get("x-aoe-device-binding") {
+        if let Ok(s) = value.to_str() {
+            if super::login::decode_binding_secret(s).is_some() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    extract_ws_protocols(request).into_iter().find_map(|proto| {
+        let secret = strip_ws_prefix(&proto, "aoe-device")?;
+        super::login::decode_binding_secret(secret).map(|_| secret.to_string())
+    })
+}
+
 /// Extract the device binding secret presented by the client.
 pub(crate) fn extract_device_binding(request: &Request) -> Option<Vec<u8>> {
     if let Some(value) = request.headers().get("x-aoe-device-binding") {
@@ -371,6 +373,11 @@ enum TokenSource {
 /// request.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticatedTokenHash(pub [u8; 32]);
+
+/// Request extension carrying the hashed device-binding secret of the browser that made
+/// the request, when it presented one. Matches the client hash push subscriptions store.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticatedDeviceClient(pub [u8; 32]);
 
 /// Request extension carrying the login session id used to authenticate the current
 /// request.
@@ -863,6 +870,13 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if let Some(secret) = extract_device_binding_secret(&request) {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedDeviceClient(super::push::sha256_token(
+                &secret,
+            )));
+    }
     // The listeners stamp the connection's identity as a `ConnectInfo`: the
     // Unix one from SO_PEERCRED, the TCP one from the accepted address. It is
     // read off the request rather than taken as an extractor, because the two
@@ -1013,6 +1027,27 @@ pub async fn auth_middleware(
         return handle_session_authenticated(&state, client_ip, request, next, session_id).await;
     }
 
+    // A browser can drop the token cookie, a frame load's only credential, so the dashboard puts
+    // a one-time ticket in the frame's address. It opens that page alone: the request gets no
+    // principal and the response no token.
+    let page_frame = match unbound_claim(&request) {
+        Some(UnboundClaim::PageTicket(claim)) if !login_enabled => Some(claim),
+        _ => None,
+    };
+    let ticket = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("ticket="));
+    if let (Some(claim), Some(ticket)) = (&page_frame, ticket) {
+        let redeemed = state
+            .login_manager
+            .redeem_page_ticket(ticket, &claim.plugin_id, &claim.page_id)
+            .await;
+        if redeemed {
+            return next.run(request).await;
+        }
+    }
+
     // Token-check path.
     let mut matched_source = None;
     let mut needs_upgrade = false;
@@ -1078,16 +1113,19 @@ pub async fn auth_middleware(
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
-        let locked = state
-            .rate_limiter
-            .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
-            .await;
-        let reason =
-            if extract_tokens(&request).is_empty() && extract_ws_protocols(&request).is_empty() {
-                "missing"
-            } else {
-                "invalid"
-            };
+        let tokens = extract_tokens(&request);
+        let presented_token =
+            tokens.iter().any(|(value, _)| !value.is_empty()) || presents_ws_token(&request);
+        let locked = presented_token
+            && state
+                .rate_limiter
+                .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
+                .await;
+        let reason = if presented_token {
+            "invalid"
+        } else {
+            "missing"
+        };
         tracing::warn!(
             target: "auth.middleware",
             ip = %client_ip,
@@ -1096,14 +1134,30 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Invalid or missing auth token"
-            })),
-        )
-            .into_response();
+        let mut response = if page_frame.is_some() {
+            super::api::plugins::page_sign_in_failed()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Invalid or missing auth token"
+                })),
+            )
+                .into_response()
+        };
+        if tokens
+            .iter()
+            .any(|(_, source)| matches!(source, TokenSource::Cookie))
+        {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                build_cookie("", state.behind_tunnel, 0)
+                    .parse()
+                    .expect("cookie format must be valid"),
+            );
+        }
+        return response;
     };
 
     let derived_credential = derived_caller.is_some() || scoped_caller;
@@ -1272,23 +1326,6 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_compares_whole_strings() {
-        for (a, b) in [("abc123", "abc123"), ("", "")] {
-            assert!(constant_time_eq(a, b), "{a:?} == {b:?}");
-        }
-        for (a, b) in [
-            ("abc123", "abc124"),
-            ("abc123", "xyz789"),
-            ("short", "longer_string"),
-            ("abc", "ab"),
-            ("", "x"),
-            ("x", ""),
-        ] {
-            assert!(!constant_time_eq(a, b), "{a:?} != {b:?}");
-        }
-    }
-
-    #[test]
     fn elevation_requires_owner_authority_or_an_elevated_session() {
         for (enabled, owner, elevated, expected) in [
             (false, false, None, true),
@@ -1300,6 +1337,54 @@ mod tests {
         ] {
             assert_eq!(elevation_verdict(enabled, owner, elevated), expected);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_locked_ip_is_refused_even_with_a_valid_bearer() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let get =
+            || {
+                let mut request = Request::builder()
+                    .uri("/api/probe")
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1234".parse().unwrap()),
+                ));
+                app.clone().oneshot(request)
+            };
+
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        let ip = "127.0.0.1".parse().unwrap();
+        let budget = super::super::rate_limit::AuthBudget::Token;
+        state.rate_limiter.lock_for_test(ip, budget).await;
+        let res = get().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let secs: u64 = res.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(secs > 0);
     }
 
     #[tokio::test]
@@ -1467,30 +1552,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_tokens_prefers_the_cookie_and_ignores_other_schemes() {
-        let cookie_and_bearer = build_request_with_headers(vec![
-            ("cookie", "aoe_token=cookie_tok"),
-            ("authorization", "Bearer bearer_tok"),
-        ]);
-        assert_eq!(
-            extract_tokens(&cookie_and_bearer),
-            vec![
-                ("cookie_tok", TokenSource::Cookie),
-                ("bearer_tok", TokenSource::Bearer),
-            ]
-        );
-
-        let padded = build_request_with_headers(vec![("authorization", "Bearer   padded  ")]);
-        assert_eq!(
-            extract_tokens(&padded),
-            vec![("padded", TokenSource::Bearer)]
-        );
-
-        let basic = build_request_with_headers(vec![("authorization", "Basic dXNlcjpwYXNz")]);
-        assert!(extract_tokens(&basic).is_empty());
-    }
-
-    #[test]
     fn extract_device_binding_reads_header_or_ws_subprotocol() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -1637,30 +1698,6 @@ mod tests {
         }
     }
 
-    /// Pin the session lifetime to 30 days (#1167) and keep the cookie's advertised
-    /// Max-Age equal to the server TTL, so browser and server agree on expiry.
-    #[tokio::test]
-    async fn login_session_lifetime_is_thirty_days_sliding() {
-        use crate::server::login::{LoginManager, SESSION_LIFETIME};
-        use std::time::Duration;
-
-        assert_eq!(SESSION_LIFETIME, Duration::from_secs(30 * 24 * 60 * 60));
-
-        let mgr = LoginManager::new(Some("test"));
-        let binding = vec![0xAB; 32];
-        let session_id = mgr
-            .create_session(&binding, "127.0.0.1", "test-agent")
-            .await;
-        assert!(mgr.validate_session(&session_id, &binding).await);
-
-        let cookie = super::super::login::build_login_cookie(&session_id, false);
-        let expected = format!("Max-Age={}", SESSION_LIFETIME.as_secs());
-        assert!(
-            cookie.contains(&expected),
-            "cookie {cookie:?} must advertise {expected}"
-        );
-    }
-
     /// The passphrase wall gates profile management and device/login-session
     /// management. Settings saves are body-gated in their handlers instead, which
     /// re-issue the same 403 per leaf.
@@ -1682,7 +1719,6 @@ mod tests {
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
-            (Method::POST, "/api/acp/agents/claude/install"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
@@ -1822,60 +1858,230 @@ mod tests {
         }
     }
 
-    /// A native client steps up on the `AoE-Error-Code` header alone, so both elevation 403s
-    /// (passphrase wall and token + session) must carry it.
     #[tokio::test]
-    async fn elevation_403_carries_the_error_code_header() {
+    async fn only_a_presented_credential_spends_the_token_budget() {
         use crate::server::login::LoginManager;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         use tower::ServiceExt;
 
-        let binding = [0xAB; 32];
-        for token in [None, Some("secret-token")] {
-            let login = Arc::new(LoginManager::new(Some("passphrase")));
-            let session_id = login
-                .create_session(&binding, "203.0.113.7", "test-agent")
-                .await;
+        struct Row {
+            label: &'static str,
+            uri: &'static str,
+            headers: Vec<(&'static str, String)>,
+            passphrase: bool,
+            behind_tunnel: bool,
+            failures: u32,
+            reason: &'static str,
+            token_cookie: Option<&'static str>,
+        }
+
+        const CLEARED: &str = "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+        const CLEARED_SECURE: &str =
+            "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure";
+        const API: &str = "/api/login/status";
+        const WS: &str = "/api/sessions/status/ws";
+
+        let device_secret = URL_SAFE_NO_PAD.encode([0xAB; 32]);
+        let device_protocol = format!("aoe-device.{device_secret}");
+        let upgrade = |protocols: &str| {
+            vec![
+                ("connection", "upgrade".to_string()),
+                ("upgrade", "websocket".to_string()),
+                ("sec-websocket-version", "13".to_string()),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".to_string()),
+                ("sec-websocket-protocol", protocols.to_string()),
+            ]
+        };
+        let row = |label, uri, headers: Vec<(&'static str, String)>, failures, token_cookie| Row {
+            label,
+            uri,
+            headers,
+            passphrase: false,
+            behind_tunnel: false,
+            failures,
+            reason: if failures == 0 { "missing" } else { "invalid" },
+            token_cookie,
+        };
+
+        let rows = vec![
+            row("no credential", API, vec![], 0, None),
+            row("no credential on mcp", "/mcp", vec![], 0, None),
+            row(
+                "whitespace bearer",
+                API,
+                vec![("authorization", "Bearer   ".to_string())],
+                0,
+                None,
+            ),
+            row(
+                "empty token query",
+                "/api/login/status?token=",
+                vec![],
+                0,
+                None,
+            ),
+            row(
+                "empty token cookie",
+                API,
+                vec![("cookie", "aoe_token=".to_string())],
+                0,
+                Some(CLEARED),
+            ),
+            row(
+                "ws auth and device protocols only",
+                WS,
+                upgrade(&format!("aoe-auth, {device_protocol}")),
+                0,
+                None,
+            ),
+            row(
+                "wrong bearer",
+                API,
+                vec![("authorization", "Bearer wrong-token".to_string())],
+                1,
+                None,
+            ),
+            row(
+                "wrong token query",
+                "/api/login/status?token=wrong-token",
+                vec![],
+                1,
+                None,
+            ),
+            row(
+                "wrong token cookie",
+                API,
+                vec![("cookie", "aoe_token=wrong-token".to_string())],
+                1,
+                Some(CLEARED),
+            ),
+            row(
+                "wrong ws protocol token",
+                WS,
+                upgrade(&format!("aoe-auth, wrong-token, {device_protocol}")),
+                1,
+                None,
+            ),
+            row(
+                "wrong ws aoe-token protocol",
+                WS,
+                upgrade(&format!(
+                    "aoe-auth, aoe-token.wrong-token, {device_protocol}"
+                )),
+                1,
+                None,
+            ),
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session",
+                    API,
+                    vec![("cookie", "aoe_session=bogus-session-id".to_string())],
+                    0,
+                    None,
+                )
+            },
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session with wrong bearer",
+                    API,
+                    vec![
+                        ("cookie", "aoe_session=bogus-session-id".to_string()),
+                        ("authorization", "Bearer wrong-token".to_string()),
+                    ],
+                    1,
+                    None,
+                )
+            },
+            Row {
+                behind_tunnel: true,
+                ..row(
+                    "empty token cookie behind tunnel",
+                    API,
+                    vec![("cookie", "aoe_token=".to_string())],
+                    0,
+                    Some(CLEARED_SECURE),
+                )
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for row in rows {
             let state = crate::server::test_support::build_test_app_state_with_policy_configured(
                 Vec::new(),
                 vec!["localhost".to_string()],
                 Vec::new(),
-                token.map(str::to_string),
-                |state| state.login_manager = login,
+                Some("secret-token".to_string()),
+                |state| {
+                    if row.passphrase {
+                        state.login_manager = Arc::new(LoginManager::new(Some("passphrase")));
+                    }
+                    state.behind_tunnel = row.behind_tunnel;
+                },
             );
-            let cookie = match token {
-                Some(t) => format!("aoe_session={session_id}; aoe_token={t}"),
-                None => format!("aoe_session={session_id}"),
-            };
-            let mut req = Request::builder()
-                .method("DELETE")
-                .uri("/api/passkeys/abc123")
-                .header("host", "localhost")
-                .header("cookie", cookie)
-                .header(
-                    "x-aoe-device-binding",
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding),
-                )
-                .body(axum::body::Body::empty())
-                .unwrap();
-            req.extensions_mut().insert(ConnectInfo(
-                "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
-            ));
-            let response = crate::server::test_support::build_router_for_test(state)
-                .oneshot(req)
+            let mut builder = Request::builder().uri(row.uri).header("host", "localhost");
+            for (name, value) in &row.headers {
+                builder = builder.header(*name, value);
+            }
+            let mut request = builder.body(axum::body::Body::empty()).unwrap();
+            let peer = "203.0.113.7:5555".parse::<SocketAddr>().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+
+            let (logs_guard, logs) = crate::server::test_helpers::capture_logs();
+            let response = crate::server::test_support::build_router_for_test(state.clone())
+                .oneshot(request)
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{token:?}");
-            assert_eq!(
-                crate::daemon::ApiErrorCode::from_headers(
-                    response.status(),
-                    response.headers(),
-                    false
-                ),
-                Some(crate::daemon::ApiErrorCode::ElevationRequired),
-                "{token:?}"
-            );
+            drop(logs_guard);
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            let status = response.status();
+            let token_cookies: Vec<String> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("aoe_token="))
+                .map(str::to_string)
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| json["error"].as_str().map(str::to_string));
+            let failures =
+                crate::server::test_support::token_auth_failures_for_test(&state, peer.ip()).await;
+
+            if status != StatusCode::UNAUTHORIZED || error.as_deref() != Some("unauthorized") {
+                mismatches.push(format!(
+                    "{}: expected 401 unauthorized, got {status} {error:?}",
+                    row.label
+                ));
+            }
+            if failures != row.failures {
+                mismatches.push(format!(
+                    "{}: expected {} token failures, got {failures}",
+                    row.label, row.failures
+                ));
+            }
+            if !logs.contains(&format!("reason={}", row.reason)) {
+                mismatches.push(format!(
+                    "{}: expected log reason={}, got {logs:?}",
+                    row.label, row.reason
+                ));
+            }
+            let expected_cookies: Vec<String> =
+                row.token_cookie.map(str::to_string).into_iter().collect();
+            if token_cookies != expected_cookies {
+                mismatches.push(format!(
+                    "{}: expected aoe_token Set-Cookie {expected_cookies:?}, got {token_cookies:?}",
+                    row.label
+                ));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]

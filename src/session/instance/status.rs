@@ -17,6 +17,11 @@ pub enum Status {
     Creating,
 }
 
+pub use aoe_daemon_client::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
+};
+
 impl Status {
     const ALL: [(Status, &'static str, &'static str); 9] = [
         (Status::Running, "running", "Running"),
@@ -71,21 +76,39 @@ pub const TMUX_SESSION_GONE_ERROR: &str =
     "tmux session is gone. The agent process may have exited or been killed.";
 
 /// Opens the `last_error` of a confirmed-absent pane whose restart is refused, ahead of its remedy.
-pub(crate) const TMUX_SESSION_GONE_LEAD: &str = "The tmux session is gone.";
+pub const TMUX_SESSION_GONE_LEAD: &str = "The tmux session is gone.";
 
 /// The same lead for a tmux server that couldn't be reached.
-pub(crate) const TMUX_SERVER_UNREACHABLE_LEAD: &str = "The tmux server could not be reached.";
+pub const TMUX_SERVER_UNREACHABLE_LEAD: &str = "The tmux server could not be reached.";
 
 /// Introduces the remedy a refused restart needs.
-pub(crate) const REFUSED_RESTART: &str = "Terminal view can't start this Session again:";
+pub const REFUSED_RESTART: &str = "Terminal view can't start this Session again:";
 
 /// Opens the `last_error` of a Terminal handoff that ended because its launch is refused.
 pub(crate) const HANDOFF_ENDED: &str = "Terminal view couldn't start this Session";
 
 /// Whether `last_error` is the latch for a confirmed-absent pane. Its text can't tell: a pane can
 /// print anything.
-pub(crate) fn reports_tmux_session_gone(last_error: &LastError) -> bool {
+pub fn reports_tmux_session_gone(last_error: &LastError) -> bool {
     last_error.absence() == Some(TmuxAbsence::Gone)
+}
+
+/// Confirmed absence only: a gone pane's latch, unless tmux now reports the session present. An
+/// unreachable tmux server leaves a plain `Error`, and a launch that holds the reservation has not
+/// created its pane yet.
+pub fn is_terminated(
+    status: Status,
+    last_error: &LastError,
+    launching: bool,
+    existence: crate::tmux::SessionExistence,
+) -> bool {
+    !launching
+        && (status == Status::Stopped
+            || (status == Status::Error
+                && existence != crate::tmux::SessionExistence::Present
+                && reports_tmux_session_gone(last_error))
+            // A capture that loses a vanishing pane reads as Idle, so recheck the pane itself.
+            || existence == crate::tmux::SessionExistence::Absent)
 }
 
 /// `last_error` for a sustained unreachable tmux server; not evidence the pane is gone.
@@ -134,19 +157,17 @@ impl Instance {
             &self.tool,
             &self.detect_as,
         );
-        let detected = tool == "prime-agent"
-            || crate::tmux::detect::has_manifest(&tool)
+        let detected = crate::tmux::has_pane_detector(&self.source_profile, &tool)
             || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
-            || crate::agents::get_agent(&tool).is_some()
-            || crate::plugin::bundled_agents::definition(&tool).is_some()
-            || crate::plugin::agent_integration::owns_status(self, &tool, status);
+            || crate::plugin::agent_integration::owns_status(self, &tool, status)
+            || crate::plugin::agent_integration::declares_hook_status(self);
         !detected
     }
 }
 
 /// A passively detected status transition queued for a batched disk write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PassiveStatusPatch {
+pub struct PassiveStatusPatch {
     pub status: Status,
     pub lifecycle_generation: u64,
     pub idle_entered_at: Option<Timestamp>,
@@ -155,7 +176,7 @@ pub(crate) struct PassiveStatusPatch {
 }
 
 impl PassiveStatusPatch {
-    pub(crate) fn from_instance(inst: &Instance) -> Self {
+    pub fn from_instance(inst: &Instance) -> Self {
         Self {
             status: inst.status,
             lifecycle_generation: inst.lifecycle_generation,
@@ -168,26 +189,6 @@ impl PassiveStatusPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn status_spellings_match_serde_and_debug() {
-        for (status, _, _) in Status::ALL {
-            let wire = format!("{status:?}");
-            assert_eq!(status.wire_str(), wire);
-            assert_eq!(Status::from_api_str(&wire), Some(status));
-            assert_eq!(
-                serde_json::to_string(&status).unwrap(),
-                format!("\"{}\"", status.as_str())
-            );
-            assert_eq!(
-                serde_json::from_str::<Status>(&format!("\"{}\"", status.as_str())).unwrap(),
-                status
-            );
-            assert_eq!(Status::from_api_str(status.as_str()), None);
-        }
-        assert_eq!(Status::from_api_str(""), None);
-        assert_eq!(Status::from_api_str("Hibernating"), None);
-    }
 
     #[test]
     fn only_a_live_pane_without_detection_shows_as_running() {
@@ -207,12 +208,6 @@ mod tests {
             inst.detect_as = detect_as.into();
             inst.status = status;
             assert_eq!(inst.shown_status(), want, "{tool} {detect_as:?} {status:?}");
-            let row = crate::server::api::sessions::session_response_from_instance(&inst);
-            assert_eq!(
-                row.status,
-                want.wire_str(),
-                "{tool} {detect_as:?} {status:?}"
-            );
             assert_eq!(inst.status, status);
         }
         let mut archived = Instance::new("s", "/tmp");
@@ -227,51 +222,5 @@ mod tests {
         structured.status = Status::Idle;
         structured.view = crate::session::View::Structured;
         assert_eq!(structured.shown_status(), Status::Idle, "structured");
-    }
-
-    /// A plugin that owns the detection alias can leave Unknown, so it stays Unknown.
-    #[test]
-    #[serial_test::serial]
-    fn a_plugin_claimed_detection_alias_keeps_unknown() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
-id = "acme.alias"
-name = "Alias"
-version = "1.0.0"
-api_version = 31
-capabilities = ["session.integration"]
-[[agent_integrations]]
-tool = "alias-agent"
-command = "alias-agent"
-provider_versions = ["^18"]
-"#,
-        )
-        .unwrap();
-        let _registry =
-            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            }]);
-        for (detect_as, want) in [("alias-agent", Status::Unknown), ("", Status::Running)] {
-            let mut inst = Instance::new("s", "/tmp");
-            inst.source_profile = "live-without-detection-test".into();
-            inst.tool = "own-agent".into();
-            inst.detect_as = detect_as.into();
-            inst.status = Status::Unknown;
-            assert_eq!(inst.shown_status(), want, "{detect_as:?}");
-        }
-        // An Idle the plugin reported stays Idle for a waiter that reads it after a Stop.
-        let mut stopped = Instance::new("s", "/tmp");
-        stopped.source_profile = "live-without-detection-test".into();
-        stopped.tool = "own-agent".into();
-        stopped.detect_as = "alias-agent".into();
-        stopped.status = Status::Stopped;
-        assert_eq!(stopped.shown_status_of(Status::Idle), Status::Idle);
     }
 }

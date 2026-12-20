@@ -5,18 +5,20 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
+import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import { clearDraft } from "../../lib/acpDrafts";
+import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   clearPendingSwitchAgent,
   getPendingSwitchAgent,
@@ -35,6 +37,7 @@ import {
   AuthStatusHint,
   UsageHint,
 } from "./ComposerControls";
+import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
 import {
   acceptForCaps,
@@ -93,23 +96,32 @@ interface Props {
   waitingFor?: string | null;
   /** Why nothing may be sent; shown as the placeholder while typing and sending are off. */
   blockedReason?: string | null;
+  /** What Send does instead of sending now, shown under the composer. */
+  sendReason?: string | null;
+  /** The Daemon is unreachable: a send that fails then is marked in the transcript, so Send promises no later
+   *  delivery. */
+  serverDown?: boolean;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
+  /** Set while mounted, so an unsent send can refill this field (AcpRuntime). */
+  composerFieldRef?: React.RefObject<ComposerField | null>;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
-  editQueuedPrompt: (id: string, text: string) => void;
+  editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
+  /** Opens the hands-free voice loop over this session. */
+  onOpenVoice?: () => void;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -127,10 +139,11 @@ export function Composer(props: Props) {
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
+  const editableQueue = useMemo(() => queuedPrompts.filter((prompt) => !prompt.held), [queuedPrompts]);
   const clearing = props.queueClearState !== null;
   const clearUnconfirmed = clearing && props.queueClearState !== "pending";
   const canResumeAfterClear = props.queueClearState === "resumable";
-  const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
+  const recall = useQueueRecall(editableQueue, client, loadText, clearing);
   const { recallRef } = recall;
   const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
   const cancelPendingSend = useCallback(() => {
@@ -140,11 +153,23 @@ export function Composer(props: Props) {
     cancelPendingSend();
     void attachments.addFiles(files);
   };
+  // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
+  const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
   const canSend =
-    !props.blockedReason &&
-    !clearUnconfirmed &&
-    !(clearing && recall.recallInfo) &&
-    (composerText.trim().length > 0 || attachments.supported.length > 0);
+    !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
+  // message needs no line: the strip above the field says Enter saves.
+  // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
+  const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
+  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
+  const line = offForClear || saves ? null : props.sendReason;
+  const reasonId = line ? `composer-reason-${sessionId}` : undefined;
+  // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
+  // holds Send off can keep.
+  const sendTitle =
+    props.blockedReason ??
+    (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
+  const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
@@ -152,15 +177,19 @@ export function Composer(props: Props) {
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
-      recall.applyRecall(null);
-      const text = client.getState().text.trim();
-      // Submitting while browsing edits in place; if the entry drained, send normally so nothing is lost.
-      if (text && queuedPrompts.some((p) => p.id === cur.id)) {
-        props.editQueuedPrompt(cur.id, text);
-        client.setText("");
-        if (taRef.current) taRef.current.style.height = "auto";
+      const prompt = queuedPrompts.find((p) => p.id === cur.id);
+      const draft = client.getState().text;
+      if (savesRecalled(queuedPrompts, cur.id, draft)) {
+        void props.editQueuedPrompt(cur.id, draft.trim()).then((saved) => {
+          if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
+          recall.applyRecall(null);
+          client.setText("");
+          if (taRef.current) taRef.current.style.height = "auto";
+        });
         return;
       }
+      recall.applyRecall(null);
+      if (prompt?.held) return;
     }
     if (clearing) {
       const text = client.getState().text;
@@ -196,6 +225,18 @@ export function Composer(props: Props) {
   }, [props.active, props.blockedReason, props.queueClearState]);
 
   usePluginDraftOperations(sessionId, client, taRef);
+  const { composerFieldRef } = props;
+  useEffect(() => {
+    if (!composerFieldRef) return;
+    const field = {
+      occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
+      load: (text: string) => loadText(text, false),
+    };
+    composerFieldRef.current = field;
+    return () => {
+      if (composerFieldRef.current === field) composerFieldRef.current = null;
+    };
+  }, [composerFieldRef, client, loadText, recallRef]);
   usePrimerPrefill(props.primerPrefill, loadText);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
@@ -242,10 +283,17 @@ export function Composer(props: Props) {
       altKey: e.altKey,
       isComposing: isImeComposing(e),
     };
+    // A held Enter sends once, here or through the primitive's own submit; its repeats may come
+    // from a key pressed on a prompt card that handed focus here.
+    if (e.repeat && decideEnterAction(keys, { isMobile, intercept: true }) === "send") {
+      e.preventDefault();
+      return;
+    }
+    const browsing = recall.recallRef.current != null;
     const recallAction = decideArrowRecall(keys, {
       caretAtStart: !!el && el.selectionStart === 0 && el.selectionEnd === 0,
-      browsing: recall.recallRef.current != null,
-      queueLen: queuedPrompts.length,
+      browsing,
+      queueLen: editableQueue.length,
     });
     if (!clearing && recallAction !== "default") {
       e.preventDefault();
@@ -254,7 +302,8 @@ export function Composer(props: Props) {
       return;
     }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
-    if (decideEnterAction(keys, { isMobile, turnActive, attachmentOnly }) === "default") return;
+    if (decideEnterAction(keys, { isMobile, intercept: turnActive || browsing || attachmentOnly }) === "default")
+      return;
     e.preventDefault();
     e.stopPropagation();
     submitComposer();
@@ -297,7 +346,7 @@ export function Composer(props: Props) {
                 </span>
                 <span className="text-text-dim">
                   {clearing
-                    ? "Waiting for Clear all… · Esc restores draft"
+                    ? "Waiting for Clear… · Esc restores draft"
                     : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
                 </span>
               </div>
@@ -326,6 +375,7 @@ export function Composer(props: Props) {
               // Cancel stays behind the Stop button; a stray Escape must not abort a turn.
               cancelOnEscape={false}
               disabled={!!props.blockedReason}
+              aria-describedby={reasonId}
               placeholder={
                 props.blockedReason ??
                 (turnActive
@@ -392,9 +442,9 @@ export function Composer(props: Props) {
               <div className="flex flex-wrap items-center gap-2 px-4 text-xs text-text-muted">
                 <p role="status">
                   {clearUnconfirmed
-                    ? "Clear all is unconfirmed. Sending is paused and your draft is kept."
-                    : "Waiting for Clear all…"}
-                  {canResumeAfterClear && " A late Clear may still remove new queued messages."}
+                    ? "Clear is unconfirmed. Sending is paused and your draft is kept."
+                    : "Waiting for Clear…"}
+                  {canResumeAfterClear && " Resume to refresh the queue, then send your draft."}
                 </p>
                 {canResumeAfterClear && (
                   <button type="button" className={BUTTON_INLINE} onClick={props.resumeAfterClear}>
@@ -447,6 +497,13 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
+                {props.onOpenVoice && speechRecognitionSupported() && (
+                  <ToolbarButton
+                    icon={<Mic className="h-3.5 w-3.5" />}
+                    label="Voice mode"
+                    onClick={props.onOpenVoice}
+                  />
+                )}
                 <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
                 <ModePicker
                   sessionId={sessionId}
@@ -489,6 +546,8 @@ export function Composer(props: Props) {
                       connecting={props.connecting}
                       steering={!!promptCapabilities?.steering}
                       disabled={!canSend}
+                      title={sendTitle}
+                      label={sendLabel}
                       onSend={submitComposer}
                     />
                   </>
@@ -498,6 +557,8 @@ export function Composer(props: Props) {
                     waitingFor={props.waitingFor}
                     connecting={props.connecting}
                     disabled={!canSend}
+                    title={sendTitle}
+                    label={sendLabel}
                     onSend={submitComposer}
                   />
                 )}
@@ -505,6 +566,18 @@ export function Composer(props: Props) {
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
+        {/* Mounted while empty, so a reason that appears or changes is announced. */}
+        <div role="status" data-testid="composer-reason-status">
+          {line && (
+            <p
+              id={reasonId}
+              data-testid="composer-reason"
+              className="mt-1.5 px-1 text-xs md:text-meta text-text-muted wrap-anywhere"
+            >
+              {line}
+            </p>
+          )}
+        </div>
       </div>
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}

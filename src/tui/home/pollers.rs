@@ -252,6 +252,10 @@ impl HomeView {
     /// Opens the regular new-session dialog, prefilled, over Home; when the
     /// dialog cannot open the list shows why.
     pub(super) fn start_suggestion(&mut self, start: Start) {
+        if self.pick_profile_if_missing() {
+            self.unfocus_suggestions();
+            return;
+        }
         match self.suggestion_dialog(start) {
             Ok(dialog) => {
                 self.unfocus_suggestions();
@@ -271,7 +275,7 @@ impl HomeView {
         if self.creating_stub_id.is_some() {
             return Err("A session is already being created");
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             return Err("No agent is available. Set one up before starting a suggestion");
         }
         let profile = self.config_profile();

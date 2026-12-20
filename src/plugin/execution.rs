@@ -82,7 +82,7 @@ impl Budget {
         let pid = child.id();
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(dir) = command.get_current_dir() {
             super::fetch::test_gate::reach(dir, "command-capture");
         }
@@ -124,7 +124,7 @@ impl Budget {
         let mut timed_out = false;
         let mut next_census = Instant::now() + Duration::from_secs(1);
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "command-observe");
             }
@@ -138,7 +138,7 @@ impl Budget {
                     ))
                     .into());
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Some(dir) = command.get_current_dir() {
                     super::fetch::test_gate::reach(dir, "command-census");
                 }
@@ -148,7 +148,7 @@ impl Budget {
                 timed_out = true;
                 break;
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "leader-exit-observe");
             }
@@ -388,40 +388,5 @@ mod tests {
             late.exited().unwrap(),
             "late uncaptured group writer must physically exit"
         );
-    }
-
-    #[test]
-    fn git_diagnostics_are_bounded_and_clone_stdout_is_discarded() {
-        let mut loud = Command::new("sh");
-        loud.args([
-            "-c",
-            "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'e' >&2; printf stdout",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-        let output = Budget::new().run(&mut loud).unwrap();
-        assert!(output.status.success());
-        // Retained identity output stays complete.
-        assert_eq!(output.stdout, b"stdout");
-        assert!(
-            output.stderr.len() <= DIAGNOSTIC_LIMIT + 128,
-            "{}",
-            output.stderr.len()
-        );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("[plugin diagnostics truncated"));
-
-        let mut noisy = Command::new("sh");
-        noisy
-            .args([
-                "-c",
-                "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'x'",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let output = Budget::new().run_discarding_stdout(&mut noisy).unwrap();
-        assert!(output.status.success());
-        assert!(output.stdout.is_empty());
     }
 }

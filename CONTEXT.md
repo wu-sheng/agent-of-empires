@@ -69,8 +69,12 @@ A Session whose `parent_session_id` names the Session that created or drives it.
 A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore and Snooze; Archive, Ignore and Snooze clear it.
+A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore, Snooze and the Session's own Hidden mark, and each of them clears it. A hidden Group leaves its members' Pins alone, and pinning a member does not take it out of Hidden.
 _Avoid_: favorite, star
+
+**Hidden**:
+A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. Nothing else changes: it runs, notifies, needs attention and takes every send, and using it does not unhide it. A Group's hide follows the whole Group to another Profile, not a single Session moved there. Archive and Trash outrank it while set and keep the mark. Snooze keeps it too: a snoozed Session stays in Hidden, unless the Client lists snoozed Sessions in a section of their own.
+_Avoid_: dismissed, ignored
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.
@@ -116,6 +120,14 @@ _Avoid_: workspace, separate workspace
 **MCP access level**:
 How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
 _Avoid_: permission level, scope (for the setting), role
+
+**Access request**:
+What a Session asks its user for with `request_access` (a wider MCP access level) `request_link` (a link to another Session of its Profile) `request_adopt` (to take a Session of its Profile as a child) or `find_session` (to learn the id and title of Sessions by title). The asking tool call waits for the answer. It waits in memory, one per Session, until the user grants or denies it in the Session's transcript. A **link** the user grants is stored on both Sessions and lets each reach the other at `tree`, without making either the other's parent and without approval authority.
+_Avoid_: permission prompt, escalation (for a link)
+
+**Plugin prompt**:
+What a plugin's MCP tool asks the user of the calling Session to allow, from inside one tool call (`mcp.call.confirm`). It shows in that Session's transcript, separate from an Access request, and the tool call waits for the answer; the plugin applies an allowed one, the Daemon applies nothing.
+_Avoid_: approval (that names an agent's tool approval), access request
 
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
@@ -187,7 +199,7 @@ What a Client draws for a Session, its Structured view or its Terminal view. Tod
 _Avoid_: Client (that is the program), frontend
 
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
+A Session rendered from cards rather than terminal output: plan, tool-call cards, diffs, approvals. A Worker runtime serves one from its own ACP log; a pane runtime serves one where its agent integration feeds the transcript (ADR 0009). A Session does not need a Worker to be drawn this way.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
@@ -310,6 +322,14 @@ A Plugin's declarative descriptor, versioned by API version.
 
 **Contribution**:
 One typed thing a Manifest adds to AoE: command, keybind, setting, UI slot, status, theme.
+
+**Agent declaration**:
+A Contribution under `agent_integrations` that gives one tool its launch command, flags and ready markers, capture and reply contract, status hooks, trust record and structured-view profile, each gated by API version. Agent support migrates from the bundled `AgentDef` table to these declarations (ADR 0008).
+_Avoid_: agent integration (for the entry), AgentDef
+
+**Agent integration plugin**:
+A Plugin that contributes one or more Agent declarations, plus, where the provider needs them, the agent-side extension they install and a Plugin worker for what static fields cannot express. A plugin that declares only launch detail needs neither: a launch makes no worker call, so dynamic launch logic lives in the executable the declaration's `command` names. A plugin that builds that executable with `[[runtime.build]]` still declares a `[runtime]` and the `runtime.worker` capability, because the host builds it at install; neither runs at launch.
+_Avoid_: agent plugin, agent support
 
 **Capability**:
 A named permission a Plugin requests in its Manifest and is granted at install.

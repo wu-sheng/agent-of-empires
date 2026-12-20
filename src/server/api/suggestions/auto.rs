@@ -3,8 +3,9 @@
 //! path a click takes.
 //!
 //! An item is started only when the Start button would need nothing from the
-//! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
-//! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
+//! user: one linked project, no hooks review, no YOLO preset or always-YOLO agent.
+//! Anything else stays a suggestion with a note. Each item is attempted at most
+//! once; see `plugin::suggestions::auto`.
 use std::collections::HashMap;
 
 use super::*;
@@ -68,12 +69,54 @@ impl Allowance {
 /// What a prefill would need from the user, as the note saying so; `Ok` with the
 /// Project's path when nothing. Read again at the create, because the item or
 /// its preset can change while the sweep awaits a start.
-pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
+pub(super) fn eligible(
+    prefill: &serde_json::Value,
+    session: &crate::session::config::SessionConfig,
+) -> Result<String, String> {
     let Some(path) = prefill["project"]["path"].as_str() else {
         return Err("no Project is linked to it".into());
     };
+    let tool = prefill["tool"].as_str().unwrap_or_default();
+    // An override replaces the plugin's command, and its launch declaration with it.
+    let declared = session
+        .agent_command_override
+        .get(tool)
+        .is_none_or(|command| command.trim().is_empty())
+        .then(|| {
+            crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                session
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+        })
+        .flatten();
+    let launch = declared
+        .as_ref()
+        .and_then(|agent| agent.contribution().launch.as_ref());
+    // Either view, since the spawn may fall back from Structured to Terminal.
+    let always_yolo = [
+        crate::session::View::Terminal,
+        crate::session::View::Structured,
+    ]
+    .into_iter()
+    .any(|view| {
+        crate::plugin::agent_integration::runs_always_yolo(
+            launch,
+            tool,
+            view,
+            &session.agent_acp_cmd,
+            &session.agent_detect_as,
+        )
+    });
     if prefill["yolo"].as_bool().unwrap_or(false) {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
+    }
+    if always_yolo {
+        return Err("its agent always runs in YOLO mode, which needs your approval".into());
     }
     if prefill["extra_projects"]
         .as_array()
@@ -82,6 +125,22 @@ pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
         return Err("more than one Project is linked to it".into());
     }
     Ok(path.to_string())
+}
+
+/// The settings an auto start launches its agent with: the profile's, with the
+/// linked Project's repo config.
+pub(super) fn launch_session(
+    profile: &str,
+    prefill: &serde_json::Value,
+) -> crate::session::config::SessionConfig {
+    match prefill["project"]["path"].as_str() {
+        Some(path) => crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            std::path::Path::new(path),
+        ),
+        None => crate::session::config::profile_config::resolve_config_or_warn(profile),
+    }
+    .session
 }
 
 /// What Start would need from the user, as the note saying so; `Ok` with the
@@ -108,7 +167,7 @@ fn needs_nothing(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let path = eligible(&prefill)?;
+    let path = eligible(&prefill, &launch_session(profile, &prefill))?;
     let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
     if review.hooks_need_trust || review.mcp_need_trust {
@@ -129,27 +188,91 @@ fn project_of(instance: &crate::session::Instance) -> &str {
         })
 }
 
-/// The Sessions of `started` that are in flight, counted per Project. A Session
+/// Whether an auto-started Session holds one of its Project's slots.
+///
+/// A create still in flight in this process holds its slot from the row alone:
+/// the Session is absent from the inventory, or reads `Idle`, until its first
+/// turn begins. So does a Session whose initial turn is still queued, whatever
+/// its status: the window a sweep could otherwise count zero in is the one
+/// where the turn has been handed off but not yet delivered, and a failed
+/// launch retries that turn once a worker is live again. A turn that failed
+/// delivery is not queued work, and a Session the user stopped or parked has
+/// nobody to deliver it, so neither holds a slot: once the turn has begun the
+/// Session's own status decides. A row whose create is not in flight here is a
+/// crash's, and the Session's own state decides instead.
+fn holds_slot(
+    start: &suggestions::AutoSession,
+    instances: &[crate::session::Instance],
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
+) -> bool {
+    if start.pending && suggestions::is_starting(&start.session_id) {
+        return true;
+    }
+    let Some(instance) = instances
+        .iter()
+        .find(|instance| instance.id == start.session_id)
+    else {
+        return false;
+    };
+    if instance.is_trashed() || instance.is_archived() || instance.is_snoozed() {
+        return false;
+    }
+    instance.counts_toward_plugin_session_cap()
+        || (!instance.is_idle_dormant()
+            && (queued_first_turn(instance, deliverable) || handed_off_first_turn(instance)))
+}
+
+/// A first turn still queued for delivery, which its create or a retry will
+/// soon send. A stopped Session or a turn the drains suppress holds nothing.
+fn queued_first_turn(
+    instance: &crate::session::Instance,
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
+) -> bool {
+    instance.status != crate::session::Status::Stopped
+        && instance
+            .pending_initial_turn
+            .as_ref()
+            .is_some_and(|turn| turn.error.is_none() && deliverable(&instance.id, turn))
+}
+
+/// A delivered first turn whose completion has not been observed yet.
+fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
+    instance
+        .first_turn_handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.delivered && !handoff.expired())
+        && matches!(
+            instance.status,
+            crate::session::Status::Idle
+                | crate::session::Status::Unknown
+                | crate::session::Status::Starting
+                | crate::session::Status::Creating
+        )
+}
+
+/// The Sessions of `started` that hold a slot, counted per Project. A Session
 /// the daemon no longer runs, or one parked by the user, holds no slot.
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for start in started {
-        let Some(instance) = instances
+    for start in started
+        .iter()
+        .filter(|start| holds_slot(start, instances, deliverable))
+    {
+        let instance = instances
             .iter()
-            .find(|instance| instance.id == start.session_id)
-            .filter(|instance| instance.counts_toward_plugin_session_cap())
-        else {
-            continue;
-        };
+            .find(|instance| instance.id == start.session_id);
         // The path the sweep admitted it under, not the one the Session ended up
         // in: a worktree Session is counted against the Project it came from.
-        let project = start
-            .project_path
-            .as_deref()
-            .unwrap_or_else(|| project_of(instance));
+        let project = match (start.project_path.as_deref(), instance) {
+            (Some(path), _) => path,
+            (None, Some(instance)) => project_of(instance),
+            // A pending row with neither is not one this build wrote.
+            (None, None) => continue,
+        };
         *counts.entry(project.to_string()).or_insert(0) += 1;
     }
     counts
@@ -388,7 +511,10 @@ async fn sweep_criterion(
                     // while this pass awaited a create holds a slot too.
                     let held = {
                         let instances = state.instances.read().await;
-                        in_flight_per_project(&started, &instances)
+                        let deliverable = |id: &str, turn: &crate::session::PendingInitialTurn| {
+                            state.session_service.turn_is_deliverable(id, turn)
+                        };
+                        in_flight_per_project(&started, &instances, &deliverable)
                             .get(&path)
                             .copied()
                             .unwrap_or(0)
@@ -444,6 +570,7 @@ async fn sweep_criterion(
                 review_fingerprint: None,
             })),
             auto,
+            None,
         )
         .await;
         let status = response.status();
@@ -537,6 +664,26 @@ mod tests {
         assert_eq!(*allowance.left(key.clone(), 3), 3, "a publish refills");
     }
 
+    /// An agent that always runs in YOLO mode is never started unattended, even
+    /// when its preset leaves YOLO off. A plugin agent says so in its launch declaration.
+    #[test]
+    #[serial_test::serial]
+    fn an_always_yolo_agent_is_not_auto_started() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_agent_plugin(
+            "acme.yolo",
+            "id = \"acme.yolo\"\nname = \"Y\"\nversion = \"1.0.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zzyolo\"\ncommand = \"zzyolo\"\n\
+             [agent_integrations.launch.yolo]\nkind = \"always\"\n",
+        );
+        let prefill = |tool: &str| serde_json::json!({ "project": { "path": "/repo" }, "tool": tool, "yolo": false });
+        let session = Default::default();
+        assert!(eligible(&prefill("pi"), &session).is_err());
+        assert!(eligible(&prefill("zzyolo"), &session).is_err());
+        assert_eq!(eligible(&prefill("claude"), &session), Ok("/repo".into()));
+    }
+
     fn running(id: &str, project_path: Option<&str>) -> suggestions::AutoSession {
         suggestions::AutoSession {
             session_id: id.into(),
@@ -559,41 +706,6 @@ mod tests {
         instance
     }
 
-    /// A Session the inventory still has keeps its row, and so does a claim this
-    /// process is still provisioning. Only a Session the daemon no longer runs,
-    /// or a claim a crash left behind, loses its attribution.
-    #[test]
-    fn only_a_session_the_daemon_lacks_or_a_crashed_claim_is_forgotten() {
-        let starting = |id: &str, pending: bool| suggestions::AutoSession {
-            session_id: id.into(),
-            project_path: None,
-            pending,
-        };
-        let started = [
-            starting("present", false),
-            starting("present-pending", true),
-            starting("gone", false),
-            starting("crashed", true),
-            starting("creating", true),
-        ];
-        let instances = [
-            running_instance("present", None),
-            running_instance("present-pending", None),
-        ];
-        let creating = suggestions::mark_starting("creating");
-        assert_eq!(
-            stale_attributions(&started, &instances),
-            ["gone", "crashed"],
-            "a create in flight keeps its claim"
-        );
-        drop(creating);
-        assert_eq!(
-            stale_attributions(&started, &instances),
-            ["gone", "crashed", "creating"],
-            "with no create in flight the claim is a crash's"
-        );
-    }
-
     /// A worktree Session is counted against the Project its start was admitted
     /// under, even when that Project is itself a linked worktree of the repo the
     /// Session records.
@@ -602,8 +714,209 @@ mod tests {
         let started = [running("w", Some("/repos/linked-worktree"))];
         let instances = [running_instance("w", Some("/repos/main"))];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(&started, &instances, &|_, _| true),
             HashMap::from([(String::from("/repos/linked-worktree"), 1)])
+        );
+    }
+
+    fn pending(id: &str) -> suggestions::AutoSession {
+        suggestions::AutoSession {
+            session_id: id.into(),
+            project_path: Some("/repos/main".into()),
+            pending: true,
+        }
+    }
+
+    /// A create in flight holds its Project's slot from the row alone, and so
+    /// does a Session whose first turn was queued or delivered and not finished.
+    #[test]
+    fn an_admitted_session_holds_its_project_until_its_first_turn_ends() {
+        let held = |start: &suggestions::AutoSession, instances: &[crate::session::Instance]| {
+            in_flight_per_project(std::slice::from_ref(start), instances, &|_, _| true)
+        };
+        let one = HashMap::from([(String::from("/repos/main"), 1)]);
+
+        // The create has not persisted the Session yet, so the inventory is empty.
+        let start = pending("s");
+        let creating = suggestions::mark_starting("s");
+        assert_eq!(held(&start, &[]), one, "a create in flight holds the slot");
+        drop(creating);
+        assert_eq!(
+            held(&start, &[]),
+            HashMap::new(),
+            "a claim no create here is running is a crash's"
+        );
+
+        // Persisted, but Idle until its task reaches the worker.
+        let mut idle = running_instance("s", None);
+        idle.status = crate::session::Status::Idle;
+        idle.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
+        let settled = suggestions::AutoSession {
+            pending: false,
+            ..pending("s")
+        };
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "an Idle Session with an undelivered task holds the slot"
+        );
+
+        // A stopped Session's queued turn has nobody to deliver it, even without
+        // the structured stop's dormant marker.
+        let mut stopped = idle.clone();
+        stopped.status = crate::session::Status::Stopped;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&stopped)),
+            HashMap::new(),
+            "a stopped Session frees the slot its queued turn would hold"
+        );
+
+        // Handed off before completion can arrive: the marker holds the slot.
+        idle.pending_initial_turn = None;
+        idle.arm_first_turn_handoff("turn");
+        idle.mark_first_turn_delivered();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "a handed-off turn holds the slot until it finishes"
+        );
+
+        // An early idle-looking poll before the turn starts keeps the slot until
+        // the delivery bound expires.
+        idle.status = crate::session::Status::Idle;
+        idle.note_terminal_first_turn_status(crate::session::Status::Starting);
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "an early Idle does not replace the delivered turn"
+        );
+
+        // The turn began and ended.
+        idle.status = crate::session::Status::Running;
+        idle.note_terminal_first_turn_status(crate::session::Status::Idle);
+        idle.status = crate::session::Status::Idle;
+        idle.note_terminal_first_turn_status(crate::session::Status::Running);
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            HashMap::new(),
+            "the turn's own completion frees the slot"
+        );
+
+        // A turn that starts and ends between terminal polls still frees it once
+        // the delivery bound expires.
+        let mut missed = running_instance("s", None);
+        missed.status = crate::session::Status::Idle;
+        missed.arm_first_turn_handoff("turn");
+        missed.mark_first_turn_delivered();
+        missed.first_turn_handoff.as_mut().unwrap().delivered_at = Some(
+            std::time::Instant::now()
+                .checked_sub(crate::session::FirstTurnHandoff::MAX_AGE)
+                .unwrap(),
+        );
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&missed)),
+            HashMap::new(),
+            "the expired claim frees a turn the poll never saw active"
+        );
+        missed.note_terminal_first_turn_status(crate::session::Status::Idle);
+        assert!(missed.first_turn_handoff.is_none());
+
+        // An unclassifiable status releases the claim at the same bound.
+        let mut unknown = running_instance("s", None);
+        unknown.status = crate::session::Status::Unknown;
+        unknown.arm_first_turn_handoff("turn");
+        unknown.mark_first_turn_delivered();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&unknown)),
+            one,
+            "a fresh Unknown claim holds the slot"
+        );
+        unknown.first_turn_handoff.as_mut().unwrap().delivered_at = Some(
+            std::time::Instant::now()
+                .checked_sub(crate::session::FirstTurnHandoff::MAX_AGE)
+                .unwrap(),
+        );
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&unknown)),
+            HashMap::new(),
+            "an expired Unknown claim releases the slot"
+        );
+        unknown.note_terminal_first_turn_status(crate::session::Status::Unknown);
+        assert!(unknown.first_turn_handoff.is_none());
+
+        // A completed structured turn releases its marker on the Idle event.
+        let mut structured = running_instance("s", None);
+        structured.status = crate::session::Status::Idle;
+        structured.arm_first_turn_handoff("turn");
+        structured.mark_first_turn_delivered();
+        structured.note_structured_first_turn_status();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&structured)),
+            HashMap::new(),
+            "a structured completion releases the slot"
+        );
+
+        // A stopped Session frees the slot its handoff held.
+        let mut handed = running_instance("s", None);
+        handed.status = crate::session::Status::Idle;
+        handed.arm_first_turn_handoff("turn");
+        handed.mark_first_turn_delivered();
+        handed.status = crate::session::Status::Stopped;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&handed)),
+            HashMap::new(),
+            "a stopped Session frees the slot its handoff held"
+        );
+
+        // A turn that failed delivery is not queued work, so it holds nothing.
+        let mut failed = running_instance("s", None);
+        failed.status = crate::session::Status::Idle;
+        failed.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
+        failed.pending_initial_turn.as_mut().unwrap().error =
+            Some("the agent never reached its prompt".into());
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "an undeliverable turn frees the slot"
+        );
+
+        // A failed launch retries its queued turn once a worker is live, so it
+        // keeps the slot its retry will need.
+        failed.status = crate::session::Status::Error;
+        failed.pending_initial_turn.as_mut().unwrap().error = None;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            one,
+            "an Error Session with a deliverable turn keeps its slot"
+        );
+
+        // A suppressed consumed turn is not queued work either.
+        assert_eq!(
+            in_flight_per_project(
+                std::slice::from_ref(&settled),
+                std::slice::from_ref(&failed),
+                &|_, _| false,
+            ),
+            HashMap::new(),
+            "a turn the drains suppress frees the slot"
+        );
+
+        // A stop leaves the turn queued but dormant, and nothing delivers it.
+        failed.status = crate::session::Status::Stopped;
+        failed.mark_idle_dormant();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "a stopped Session frees the slot its turn would have held"
+        );
+
+        // A Session the user parked keeps no slot, even with a task queued.
+        let mut parked = idle;
+        parked.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
+        parked.trash();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&parked)),
+            HashMap::new()
         );
     }
 
@@ -625,7 +938,7 @@ mod tests {
             parked,
         ];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(&started, &instances, &|_, _| true),
             HashMap::from([
                 (String::from("/repos/main"), 1),
                 (String::from("/tmp/aoe-worktree/live"), 1),

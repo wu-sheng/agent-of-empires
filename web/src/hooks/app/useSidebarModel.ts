@@ -26,7 +26,7 @@ import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
-import { keepUnshown, moveId, orderStartingWith } from "../../lib/sidebarReorder";
+import { keepUnshown, moveId, orderStartingWith, withShown } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
 import {
   GROUP_BY_FEATURE,
@@ -39,7 +39,6 @@ import {
 import type { PathOrder } from "../../lib/sidebarGroups";
 import type { ProjectInfo, Workspace } from "../../lib/types";
 import type { SharedRead } from "../useSessions";
-import { useAttentionJump } from "../useAttentionJump";
 import { useNestedSidebarGroups } from "../useNestedSidebarGroups";
 import { isSyntheticGroup, useRepoGroups } from "../useRepoGroups";
 import { useSessionGroups } from "../useSessionGroups";
@@ -246,21 +245,25 @@ export function useSidebarModel({
     pluginSort,
     drawsRepoHeaders: groupBy === "project",
   });
-  // Under Custom, Group headers follow the Daemon's Group order, under Newest first their newest session, and under
+  // Under Custom, Group headers follow the Daemon's Group order, under Newest first or Last activity their newest or latest-used session, and under
   // Name they stay A to Z.
   const comparePaths = useMemo<PathOrder | undefined>(
-    () => (sort === "custom" ? groupPathComparator(mergeGroupOrder(groupOrder)) : sort === "newest" ? sort : undefined),
+    () =>
+      sort === "custom"
+        ? groupPathComparator(mergeGroupOrder(groupOrder))
+        : sort === "newest" || sort === "last_activity"
+          ? sort
+          : undefined,
     [sort, groupOrder],
   );
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
   const nested = useNestedSidebarGroups(repo.groups, compareWorkspace, comparePaths);
 
-  // The rendered groups in display order, so jump-to-next and drags follow what the user sees.
+  // The rendered groups in display order, so drags follow what the user sees.
   const displayGroups = useMemo(
     () => (groupBy === "project" ? nested.groups.flatMap((n) => n.subgroups) : session.groups),
     [groupBy, nested.groups, session.groups],
   );
-  const attentionJump = useAttentionJump(displayGroups);
 
   // Says why the list moved when another Client kind changed the view, and only when the rows on screen moved. Only a
   // change between two Daemon reads is named, so a refused local pick falling back is not blamed on a peer.
@@ -484,7 +487,7 @@ export function useSidebarModel({
     safeSetItem(PICK_KEY, JSON.stringify(ref));
   }, []);
 
-  // Under Name or Newest first a drag switches to Custom starting from the order on screen, so nothing else moves.
+  // Under any sort but Custom a drag switches to Custom starting from the order on screen, so nothing else moves.
   const frozen = sort !== "custom" && !pluginSort;
   const onScreenOrder = useCallback(
     (): ShownOrder => ({
@@ -537,7 +540,7 @@ export function useSidebarModel({
     },
     [dropUndo, changeOrdering],
   );
-  /** Under Name or Newest first, commits `patch` with the Group order on screen and the switch to Custom, with
+  /** Under any sort but Custom, commits `patch` with the Group order on screen and the switch to Custom, with
    *  `header`, a Group header drag, on top of them. */
   const switchToCustom = useCallback(
     (patch: ShownOrder, header?: { profile: string; path: string; over: string; after: boolean }) => {
@@ -639,19 +642,21 @@ export function useSidebarModel({
     ],
   );
 
-  /** Moves a row next to `overId`, after it when the drag went down. */
+  /** Moves a row next to its sibling `overId`, after it when the drag went down; no other row moves. `shown` lists the
+   *  unpinned rows on screen in the dragged row's list. */
   const moveWorkspace = useCallback(
-    (activeId: string, overId: string, after: boolean) => {
-      if (refuseWhileSaving()) return;
+    (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => {
+      if (activeId === overId || refuseWhileSaving()) return;
       reportFeatureUse("row_reorder");
       // Moving next to a row the order does not list yet needs it listed.
       if (frozen) {
-        const shown = onScreenOrder();
-        switchToCustom({ ...shown, order: moveId(shown.order, activeId, overId, after) });
+        const onScreen = onScreenOrder();
+        switchToCustom({ ...onScreen, order: moveId(onScreen.order, activeId, overId, after) });
         return;
       }
-      const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);
-      commit({ order: moveId(listed ? workspaceOrdering : onScreenOrder().order, activeId, overId, after) });
+      const saved = withShown(workspaceOrdering, [...new Set(shown ?? [])]);
+      const listed = saved.includes(activeId) && saved.includes(overId);
+      commit({ order: moveId(listed ? saved : onScreenOrder().order, activeId, overId, after) });
     },
     [refuseWhileSaving, frozen, workspaceOrdering, onScreenOrder, switchToCustom, commit],
   );
@@ -742,6 +747,5 @@ export function useSidebarModel({
     moveWorkspace,
     moveRepository,
     moveGroupHeader,
-    attentionJump,
   };
 }

@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::acp::client::http::PromptDispositionWire;
-use crate::acp::client::{require_daemon, HttpClient, HttpError};
+use crate::acp::client::{HttpClient, HttpError};
+use crate::cli::daemon_start::require_daemon;
 use crate::session::{StartBlocked, View};
 
 #[derive(Args)]
@@ -39,6 +40,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
             .prompt(
                 &session.id,
                 &args.message,
+                None,
                 args.no_revive,
                 crate::daemon::PromptOrigin::Cli,
             )
@@ -47,6 +49,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Sent => "Sent",
                 PromptDispositionWire::Steered => "Steered into",
                 PromptDispositionWire::Queued => "Queued",
+                PromptDispositionWire::Replayed => "Already accepted",
             })
     } else {
         client

@@ -1,7 +1,6 @@
 import type { PluginUpdateChangelog, PluginUpdateConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal } from "./PluginModal";
-import { uniqueSlots } from "./uniqueSlots";
+import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   /** The access disclosure, or null for a safe version bump (changelog only). */
@@ -99,11 +98,11 @@ export function PluginUpdateConsentModal({
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
               <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-secondary">
-                <div>
+                <div className="whitespace-pre-wrap break-words">
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
                 {agentIntegrationDetails(agent, consent.sandbox_report_dir).map((detail, index) => (
-                  <div key={index} className="pl-4">
+                  <div key={index} className="pl-4 whitespace-pre-wrap break-words">
                     {detail}
                   </div>
                 ))}
@@ -113,9 +112,7 @@ export function PluginUpdateConsentModal({
         </ModalSection>
       )}
 
-      {consent && consent.ui.length > 0 && (
-        <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>
-      )}
+      {consent && <PluginUiDisclosure ui={consent.ui} />}
 
       {needsConsent && (
         <p className="mb-3 text-meta text-text-secondary">

@@ -3,12 +3,14 @@
 // rendered by the sidebar.
 
 import { useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiEntry } from "../../lib/api";
 import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
 import {
   byOrder,
   chipEntries,
+  entryKey,
   entryText,
   entryTone,
   globalEntries,
@@ -24,7 +26,7 @@ import { PluginPaneBody } from "./PluginPane";
 // A plugin's tone tints the card, so it keeps CARD's shape and edge without its fill.
 const TONED_CARD = "rounded-xl max-md:rounded-2xl border border-surface-700/50 shadow-md px-4 py-3";
 import { BadgeChip, BadgeItems, Spinner } from "./SlotChrome";
-import { objectList, renderIcon } from "./slotPayload";
+import { objectList, pluginLinkProps, renderIcon, safeHref } from "./slotPayload";
 
 export interface ComposerActionSnapshot {
   text: string;
@@ -32,20 +34,14 @@ export interface ComposerActionSnapshot {
   selectionEnd: number;
 }
 
-const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
-
 /** An entry is a single badge or an `items` list; `items: []` clears it. */
-function EntryBadge({ entry }: { entry: PluginUiEntry }) {
+export function EntryBadge({ entry }: { entry: PluginUiEntry }) {
   const items = objectList(entry.payload, "items");
   return items ? (
-    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} />
+    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} stateKey={entryKey(entry)} />
   ) : (
     <BadgeChip item={entry.payload} slot={entry.slot} pluginId={entry.plugin_id} />
   );
-}
-
-export function PluginStatusBarSegments() {
-  return chipEntries(usePluginUiEntries(), "status-bar").map((e) => <EntryBadge key={entryKey(e)} entry={e} />);
 }
 
 export function PluginHeaderStartSegments() {
@@ -66,16 +62,38 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
       {entries.map((e) => {
         const text = entryText(e);
         if (!text) return null;
+        const href = safeHref(payloadStr(e, "href"));
+        const className = `max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}${href ? " hover:underline" : ""}`;
+        if (!href) {
+          return (
+            <span
+              key={entryKey(e)}
+              className={className}
+              title={payloadStr(e, "tooltip") || text}
+              data-plugin-slot="row-column"
+              data-plugin-id={e.plugin_id}
+            >
+              {text}
+            </span>
+          );
+        }
+        const linkProps = pluginLinkProps(href);
         return (
-          <span
+          <a
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}`}
+            className={className}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
+            data-testid="plugin-row-column-link"
+            {...linkProps}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              linkProps.onClick(ev);
+            }}
           >
             {text}
-          </span>
+          </a>
         );
       })}
     </span>
@@ -123,6 +141,8 @@ export function PluginCards() {
   );
 }
 
+const HOME_PANE_TITLE = "border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary";
+
 /** Host-wide panes on the overview, sharing the session pane renderer. */
 export function PluginHomePanes() {
   const entries = globalEntries(usePluginUiEntries(), "home-pane");
@@ -131,13 +151,19 @@ export function PluginHomePanes() {
     <div className="mt-4 flex w-full max-w-2xl flex-col gap-3" data-testid="plugin-home-panes">
       {entries.map((e) => {
         const title = payloadStr(e, "title");
+        const safe = safeHref(payloadStr(e, "href"));
         return (
           <div key={entryKey(e)} className={`${CARD} !px-0 overflow-hidden`} data-plugin-id={e.plugin_id}>
-            {title && (
-              <div className="border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary">
-                {title}
-              </div>
+            {title && safe && (
+              <a
+                {...pluginLinkProps(safe)}
+                className={`${HOME_PANE_TITLE} flex items-center gap-2 hover:bg-surface-700/40 focus-visible:!-outline-offset-2`}
+              >
+                <span className="min-w-0 wrap-anywhere">{title}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-text-dim" aria-hidden />
+              </a>
             )}
+            {title && !safe && <div className={HOME_PANE_TITLE}>{title}</div>}
             <PluginPaneBody entry={e} titleInChrome />
           </div>
         );

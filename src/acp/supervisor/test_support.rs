@@ -1,33 +1,52 @@
 //! Test hooks and fixtures for driving supervisor lifecycles without real runners.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
 
 use super::{
-    lock_recover, BroadcastSink, ChannelSink, Launcher, Persisted, ResumeKind, ResumeReservation,
-    ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
+    lock_recover, BroadcastSink, Launcher, ResumeKind, SpawnRequest, Supervisor, WorkerHandle,
+    WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
+#[cfg(test)]
+use super::{ChannelSink, Persisted, ResumeReservation, ResumeReservationOutcome, SupervisorError};
+#[cfg(test)]
+use crate::acp::acp_client::SpawnConfig;
+use crate::acp::acp_client::{AcpClient, AcpError, TurnTracker};
+#[cfg(test)]
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
+#[cfg(test)]
 use crate::acp::event_store::EventStore;
 use crate::acp::runner_lifecycle::{Lease, ProcessControl, RunnerIdentity, Settlement};
 use crate::acp::state::{AcpSessionId, Event};
 use crate::process::worker_registry::{self, WorkerRecord};
 
-pub(crate) struct AgentKeyGate {
-    pub(crate) before_read: Arc<tokio::sync::Barrier>,
-    pub(crate) after_read: Arc<tokio::sync::Barrier>,
+/// A launcher that counts its calls and fails every launch.
+pub fn counting_failing_launcher() -> (Launcher, Arc<AtomicUsize>) {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&launches);
+    let launcher: Launcher = Arc::new(move |_config, _id| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err::<AcpClient, _>(AcpError::Spawn("test launcher".into())) })
+    });
+    (launcher, launches)
+}
+
+pub struct AgentKeyGate {
+    pub before_read: Arc<tokio::sync::Barrier>,
+    pub after_read: Arc<tokio::sync::Barrier>,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
-    pub(crate) fn test_gate_prompt_publish(&self, gate: Arc<tokio::sync::Barrier>) {
+    pub fn test_gate_prompt_publish(&self, gate: Arc<tokio::sync::Barrier>) {
         *self.prompt_publish_gate.lock().unwrap() = Some(gate);
     }
 
     /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    #[cfg(any(test, debug_assertions))]
     pub(super) async fn pass_prompt_publish_gate(&self) {
         let gate = self.prompt_publish_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -36,45 +55,46 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    pub(crate) fn test_gate_agent_key(&self, gate: AgentKeyGate) {
+    pub fn test_gate_agent_key(&self, gate: AgentKeyGate) {
         *self.agent_key_gate.lock().unwrap() = Some(gate);
     }
 
-    pub(crate) fn with_process_control(mut self, control: Arc<dyn ProcessControl>) -> Self {
+    pub fn with_process_control(mut self, control: Arc<dyn ProcessControl>) -> Self {
         self.process_control = control;
         self
     }
 
-    pub(crate) fn with_launcher(mut self, launcher: Launcher) -> Self {
+    pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
+        self.installs_adapters = false;
         self
     }
 
-    pub(crate) fn test_cancel_requested(&self, lease: &Lease) -> bool {
+    pub fn test_cancel_requested(&self, lease: &Lease) -> bool {
         lock_recover(&self.lifecycle)
             .cancel_requested(lease)
             .is_some()
     }
 
     /// What the drain task records for a worker that failed before establishing a session.
-    pub(crate) fn note_startup_failure(&self, session_id: &str) {
+    pub fn note_startup_failure(&self, session_id: &str) {
         lock_recover(&self.startup_failures).insert(session_id.to_string());
     }
 
     /// Leave the session mid-teardown, where an unproven settlement parks it.
-    pub(crate) fn test_hold_stopping(&self, session_id: &str) -> Option<Lease> {
+    pub fn test_hold_stopping(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).adopt_for_stop(session_id)
     }
 
     /// Leave the session mid-start, as an explicit resume does before its worker is ready.
-    pub(crate) fn test_hold_starting(&self, session_id: &str) -> Lease {
+    pub fn test_hold_starting(&self, session_id: &str) -> Lease {
         lock_recover(&self.lifecycle)
             .admit(session_id, ResumeKind::Spawn)
             .expect("admit")
     }
 
     /// Finish a start `test_hold_starting` left open, as installation does.
-    pub(crate) fn test_finish_starting(&self, lease: &Lease) {
+    pub fn test_finish_starting(&self, lease: &Lease) {
         lock_recover(&self.lifecycle)
             .install(lease, None)
             .expect("install");
@@ -82,7 +102,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Land a command-recording worker on a start `test_hold_starting` left open, as a resume
     /// does once its worker is ready, waking anyone waiting for it.
-    pub(crate) async fn test_land_worker_cmd_recording(
+    pub async fn test_land_worker_cmd_recording(
         &self,
         session_id: &str,
         lease: &Lease,
@@ -102,6 +122,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind: WorkerKind::Attached,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container: None,
+                pinned: None,
             },
         );
         drop(workers);
@@ -110,16 +132,16 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// End a teardown `test_hold_stopping` left open.
-    pub(crate) fn test_settle_stopping(&self, lease: &Lease) {
+    pub fn test_settle_stopping(&self, lease: &Lease) {
         lock_recover(&self.lifecycle).settle(lease, Settlement::Proven);
     }
 
     /// Reports each session a `wait_for_worker` call starts parking on.
-    pub(crate) fn watch_worker_waits(&self) -> broadcast::Receiver<String> {
+    pub fn watch_worker_waits(&self) -> broadcast::Receiver<String> {
         self.worker_waits.subscribe()
     }
 
-    pub(crate) async fn test_flush_worker_commands(&self, session_id: &str) {
+    pub async fn test_flush_worker_commands(&self, session_id: &str) {
         self.client_for_session(session_id)
             .await
             .unwrap()
@@ -128,7 +150,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Occupy a slot with a fake in-memory worker; returns its epoch.
-    pub(crate) async fn test_insert_worker(&self, session_id: &str) -> u64 {
+    pub async fn test_insert_worker(&self, session_id: &str) -> u64 {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await
@@ -136,7 +158,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// The turn tracker of an installed fake worker.
-    pub(crate) async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+    pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
         let client = self
             .client_for_session(session_id)
             .await
@@ -145,7 +167,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Admit a prompt without storing it, as `publish_user_prompt` does first.
-    pub(crate) fn test_note_admission(
+    pub fn test_note_admission(
         &self,
         session_id: &str,
     ) -> Option<crate::acp::runner_lifecycle::AdmissionGuard> {
@@ -155,7 +177,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Occupy a slot with a fake worker already carrying what a real drain
     /// publishes before the assigned frame reaches the listener: the
     /// agent-assigned id, and the store the launch observed (#4127).
-    pub(crate) async fn test_insert_worker_with_native_handoff(
+    pub async fn test_insert_worker_with_native_handoff(
         &self,
         session_id: &str,
         acp_session_id: &str,
@@ -175,7 +197,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.
-    pub(crate) async fn test_respawn_worker(&self, session_id: &str) -> u64 {
+    pub async fn test_respawn_worker(&self, session_id: &str) -> u64 {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
         let mut workers = self.workers.lock().await;
         let handle = workers.get_mut(session_id).expect("test worker");
@@ -192,7 +214,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Leave a running fixture part-way through a respawn, so it reports `Resuming`.
-    pub(crate) async fn test_begin_respawn(&self, session_id: &str) {
+    pub async fn test_begin_respawn(&self, session_id: &str) {
         let mut workers = self.workers.lock().await;
         let handle = workers.get_mut(session_id).expect("test worker");
         let (respawn, _) = lock_recover(&self.lifecycle)
@@ -202,8 +224,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Parks an approval on the session's installed worker; see
-    /// [`AcpClient::test_park_approval`].
-    pub(crate) async fn test_park_approval(
+    /// `AcpClient::test_park_approval`.
+    pub async fn test_park_approval(
         &self,
         session_id: &str,
         nonce: &str,
@@ -218,15 +240,46 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// A fake worker whose runner write fails for every named cancel.
-    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+    pub async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
         let (client, _tx) =
             AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await;
     }
 
+    pub async fn test_insert_worker_reset_error(
+        &self,
+        session_id: &str,
+        outcome: crate::acp::acp_client::ResetSessionOutcome,
+    ) {
+        let (client, _tx) = AcpClient::fake_for_test_reset_error(
+            AcpSessionId(format!("acp-{session_id}")),
+            outcome,
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
+    /// Pin `execution` for `agent` on the session's installed fixture worker.
+    pub async fn test_pin(
+        &self,
+        session_id: &str,
+        agent: &str,
+        execution: crate::acp::agent_profiles::Execution,
+    ) {
+        self.workers
+            .lock()
+            .await
+            .get_mut(session_id)
+            .unwrap()
+            .pinned = Some(super::Classified {
+            agent: agent.into(),
+            execution,
+        });
+    }
+
     /// A fake worker whose command loop records every command it receives.
-    pub(crate) async fn test_insert_worker_cmd_recording(
+    pub async fn test_insert_worker_cmd_recording(
         &self,
         session_id: &str,
     ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
@@ -238,7 +291,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// A fake worker that records the text of every prompt it receives.
-    pub(crate) async fn test_insert_worker_prompt_recording(
+    pub async fn test_insert_worker_prompt_recording(
         &self,
         session_id: &str,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
@@ -253,7 +306,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// A fake worker whose session is not assigned yet, as in a fresh start.
-    pub(crate) async fn test_insert_unassigned_worker(&self, session_id: &str) {
+    pub async fn test_insert_unassigned_worker(&self, session_id: &str) {
         let (client, _tx, _cmds) =
             AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
         self.test_install_handle(
@@ -266,16 +319,16 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Owes `session_id` a `Stopped` with `reason`, as a failed teardown write leaves it.
-    pub(crate) fn test_owe_stop(&self, session_id: &str, reason: &'static str) {
+    pub fn test_owe_stop(&self, session_id: &str, reason: &'static str) {
         lock_recover(&self.orphan_stops)
             .insert(session_id.into(), super::teardown::OrphanStop::owed(reason));
     }
 
-    pub(crate) fn test_current_lease(&self, session_id: &str) -> Option<Lease> {
+    pub fn test_current_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
-    pub(crate) async fn test_mark_worker_assigned(&self, session_id: &str) {
+    pub async fn test_mark_worker_assigned(&self, session_id: &str) {
         self.client_for_session(session_id)
             .await
             .expect("worker installed")
@@ -283,7 +336,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// The event a fresh worker publishes once attached; it clears a startup error.
-    pub(crate) fn test_publish_worker_attached(&self, session_id: &str) {
+    pub fn test_publish_worker_attached(&self, session_id: &str) {
         self.publish_next(
             session_id,
             &Event::AcpSessionAssigned {
@@ -292,18 +345,44 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
     }
 
-    pub(crate) async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
+    pub async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Attached, Some(identity))
             .await;
     }
 
+    #[cfg(test)]
+    pub(super) async fn test_install_attached_in_container(
+        &self,
+        session_id: &str,
+        identity: RunnerIdentity,
+        container: &str,
+    ) -> Lease {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.install_test_handle(
+            session_id,
+            client,
+            WorkerKind::Attached,
+            Some(identity),
+            Some(container.to_string()),
+        )
+        .await
+    }
+
+    pub async fn test_install_attached_without_runner(&self, session_id: &str) {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.test_install_handle(session_id, client, WorkerKind::Attached, None)
+            .await;
+    }
+
+    #[cfg(test)]
     pub(super) async fn test_install_stdio(&self, session_id: &str) -> Lease {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn test_install_runner(
         &self,
         session_id: &str,
@@ -325,6 +404,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         client: AcpClient,
         kind: WorkerKind,
         identity: Option<RunnerIdentity>,
+    ) -> Lease {
+        let container = match &kind {
+            WorkerKind::Runner { spawn_config } => {
+                super::launch::enabled_container(spawn_config.sandbox_info.as_ref())
+            }
+            _ => None,
+        };
+        self.install_test_handle(session_id, client, kind, identity, container)
+            .await
+    }
+
+    async fn install_test_handle(
+        &self,
+        session_id: &str,
+        client: AcpClient,
+        kind: WorkerKind,
+        identity: Option<RunnerIdentity>,
+        container: Option<String>,
     ) -> Lease {
         let mut workers = self.workers.lock().await;
         let lease = {
@@ -359,13 +456,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container,
+                pinned: None,
             },
         );
         lease
     }
 
     /// Drop a fake worker, freeing its capacity slot.
-    pub(crate) async fn test_remove_worker(&self, session_id: &str) {
+    pub async fn test_remove_worker(&self, session_id: &str) {
         let mut workers = self.workers.lock().await;
         if let Some(handle) = workers.remove(session_id) {
             lock_recover(&self.lifecycle).release_running(&handle.lease);
@@ -374,20 +473,22 @@ impl<S: BroadcastSink> Supervisor<S> {
 }
 
 /// In-memory sink that captures published frames.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct VecSink {
     pub(super) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
     pub(super) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     pub(super) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
-    pub(super) stale_background_agent_ids: std::sync::Mutex<Vec<String>>,
 }
 
+#[cfg(test)]
 impl VecSink {
     pub(super) fn new() -> Arc<Self> {
         Arc::default()
     }
 }
 
+#[cfg(test)]
 impl BroadcastSink for VecSink {
     fn publish(&self, session_id: &str, seq: u64, event: &Event) {
         self.frames
@@ -401,11 +502,9 @@ impl BroadcastSink for VecSink {
     fn unresolved_elicitation_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         self.stale_elicitation_nonces.lock().unwrap().clone()
     }
-    fn unresolved_background_agent_ids(&self, _session_id: &str) -> Vec<String> {
-        self.stale_background_agent_ids.lock().unwrap().clone()
-    }
 }
 
+#[cfg(test)]
 pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
     sink.frames
         .lock()
@@ -413,13 +512,14 @@ pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
         .iter()
         .filter(|(id, _, _)| id == session_id)
         .filter_map(|(_, _, ev)| match ev {
-            Event::Stopped { reason } => Some(reason.clone()),
+            Event::Stopped { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .collect()
 }
 
 /// Runs `hook` when a `Stopped` is written.
+#[cfg(test)]
 pub(super) struct StoppedHook {
     pub(super) inner: Arc<ChannelSink>,
     pub(super) hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -427,6 +527,7 @@ pub(super) struct StoppedHook {
     pub(super) fail_hooked_write: bool,
 }
 
+#[cfg(test)]
 impl BroadcastSink for StoppedHook {
     fn publish(&self, id: &str, seq: u64, event: &Event) {
         self.inner.publish(id, seq, event);
@@ -463,25 +564,34 @@ impl BroadcastSink for StoppedHook {
     }
 }
 
+#[cfg(test)]
 pub(super) fn channel_sink() -> (
     Arc<ChannelSink>,
     Arc<EventStore>,
-    broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
+    tempfile::TempDir,
+) {
+    channel_sink_with_cache(Arc::new(crate::acp::control_cache::ControlStateCache::new()))
+}
+
+#[cfg(test)]
+pub(super) fn channel_sink_with_cache(
+    cache: Arc<crate::acp::control_cache::ControlStateCache>,
+) -> (
+    Arc<ChannelSink>,
+    Arc<EventStore>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
     tempfile::TempDir,
 ) {
     let tmp = tempfile::TempDir::new().unwrap();
     let event_store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap());
     let (tx, rx) = broadcast::channel(16);
-    let sink = Arc::new(ChannelSink::new(
-        tx,
-        event_store.clone(),
-        Arc::new(crate::acp::control_cache::ControlStateCache::new()),
-    ));
+    let sink = Arc::new(ChannelSink::new(tx, event_store.clone(), cache));
     (sink, event_store, rx, tmp)
 }
 
 /// Isolate HOME under a short `/tmp` path so runner socket paths stay valid.
-pub(super) fn isolate_home() -> (crate::session::test_support::AppDirGuard, tempfile::TempDir) {
+pub fn isolate_home() -> (crate::session::test_support::AppDirGuard, tempfile::TempDir) {
     let tmp = tempfile::TempDir::with_prefix_in("aoe-lease-", "/tmp").unwrap();
     let home = crate::session::test_support::isolate_app_dir_at(tmp.path());
     (home, tmp)
@@ -489,6 +599,7 @@ pub(super) fn isolate_home() -> (crate::session::test_support::AppDirGuard, temp
 
 /// A `work-codex` wrapper of `codex` with a declared store under a hook-supplied HOME. The
 /// base `~/.codex` holds a conflicting `base` server; the wrapper store holds `account`.
+#[cfg(test)]
 pub(super) fn codex_wrapper_fixture() -> (
     crate::session::test_support::AppDirGuard,
     tempfile::TempDir,
@@ -520,6 +631,7 @@ pub(super) fn codex_wrapper_fixture() -> (
     (home, temp, account)
 }
 
+#[cfg(test)]
 pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
     crate::session::SandboxInfo {
         provider: None,
@@ -531,12 +643,13 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         custom_instruction: None,
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
-        container_workdir: None,
+        // None makes attach ask the host container runtime (#7021).
+        container_workdir: Some("/workspace/aoe-test-sandbox".into()),
         workspace_root_identity: None,
     }
 }
 
-pub(crate) fn spawn_request(session_id: &str) -> SpawnRequest {
+pub fn spawn_request(session_id: &str) -> SpawnRequest {
     SpawnRequest {
         launch_admission: None,
         expected_lifecycle_generation: 0,
@@ -565,9 +678,11 @@ pub(crate) fn spawn_request(session_id: &str) -> SpawnRequest {
         agent_command_override: None,
         claude_store_pin: None,
         proxy: None,
+        account: None,
     }
 }
 
+#[cfg(test)]
 pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
@@ -598,9 +713,11 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
         adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
@@ -630,7 +747,7 @@ pub(super) fn worker_record(session_id: &str, pid: u32, socket: PathBuf) -> Work
 
 /// Record `agent` as the session's runner. A live record keeps its control socket bound for as
 /// long as the returned listener lives; a dead one has no socket, as after an unclean death.
-pub(crate) fn save_agent_record(
+pub fn save_agent_record(
     session_id: &str,
     agent: &str,
     live: bool,
@@ -648,6 +765,7 @@ pub(crate) fn save_agent_record(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn save_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();
     let mut record = worker_record(session_id, pid, socket).with_generation(generation);
@@ -655,6 +773,7 @@ pub(crate) fn save_record(session_id: &str, pid: u32, generation: u64) {
     worker_registry::save(&record).unwrap();
 }
 
+#[cfg(test)]
 pub(crate) fn attested_test_birth(
     pid: u32,
     generation: u64,
@@ -665,6 +784,7 @@ pub(crate) fn attested_test_birth(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentity {
     RunnerIdentity {
         pid,
@@ -675,6 +795,7 @@ pub(crate) fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentit
     }
 }
 
+#[cfg(test)]
 pub(crate) fn save_attested_test_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();
     let mut record = worker_record(session_id, pid, socket).with_generation(generation);
@@ -685,13 +806,14 @@ pub(crate) fn save_attested_test_record(session_id: &str, pid: u32, generation: 
 
 /// Holds a gated launch until the test opens it.
 #[derive(Default)]
-pub(crate) struct Gate {
-    pub(crate) entered: Arc<tokio::sync::Notify>,
-    pub(crate) open: Arc<tokio::sync::Notify>,
+pub struct Gate {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub open: Arc<tokio::sync::Notify>,
 }
 
 /// Freeze the fake producer's proof, then park before registry publication.
 /// Event senders are retained so drains never see a close.
+#[cfg(test)]
 pub(super) fn gated_launcher(gate: &Gate, pid: u32) -> Launcher {
     let entered = Arc::clone(&gate.entered);
     let open = Arc::clone(&gate.open);
@@ -727,7 +849,7 @@ pub(super) fn gated_launcher(gate: &Gate, pid: u32) -> Launcher {
 }
 
 /// Park after the runner record exists but before the handshake returns.
-pub(crate) fn recording_gated_launcher(
+pub fn recording_gated_launcher(
     gate: &Gate,
     pid: u32,
     session_id: &str,
@@ -772,6 +894,7 @@ pub(crate) fn recording_gated_launcher(
     (launcher, deleted)
 }
 
+#[cfg(test)]
 pub(super) fn reserve(
     outcome: Result<ResumeReservationOutcome, SupervisorError>,
 ) -> ResumeReservation {
@@ -783,17 +906,18 @@ pub(super) fn reserve(
 
 /// Records real process-group signals while treating fixture scope names as exact probes.
 #[derive(Default)]
-pub(crate) struct ObservedProcessControl {
+pub struct ObservedProcessControl {
     inner: crate::acp::runner_lifecycle::SystemProcessControl,
     signals: std::sync::Mutex<Vec<(RunnerIdentity, &'static str)>>,
     scopes: std::sync::Mutex<Vec<worker_registry::ScopeOwnership>>,
 }
 
 impl ObservedProcessControl {
-    pub(crate) fn signals(&self) -> Vec<(RunnerIdentity, &'static str)> {
+    pub fn signals(&self) -> Vec<(RunnerIdentity, &'static str)> {
         self.signals.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn scopes(&self) -> Vec<worker_registry::ScopeOwnership> {
         self.scopes.lock().unwrap().clone()
     }
@@ -834,12 +958,13 @@ impl ProcessControl for ObservedProcessControl {
 
 /// A real child identity and compatible control socket. The first initialize stays
 /// unanswered until its exact connection closes. The second resumes the same turn.
-pub(crate) struct HeldAttachRunner {
-    pub(crate) record: WorkerRecord,
-    pub(crate) identity: RunnerIdentity,
+pub struct HeldAttachRunner {
+    pub record: WorkerRecord,
+    pub identity: RunnerIdentity,
     entered: Option<tokio::sync::oneshot::Receiver<()>>,
     disconnected: Option<tokio::sync::oneshot::Receiver<()>>,
     completion: Option<tokio::sync::oneshot::Sender<()>>,
+    resumed: mpsc::Receiver<String>,
     trailer: Arc<std::sync::atomic::AtomicBool>,
     peer: tokio::task::JoinHandle<()>,
     child: std::process::Child,
@@ -847,11 +972,31 @@ pub(crate) struct HeldAttachRunner {
 }
 
 impl HeldAttachRunner {
-    pub(crate) fn new(
+    pub fn new(
         session_id: &str,
         cwd: &std::path::Path,
         generation: u64,
         profile: Option<&str>,
+    ) -> Self {
+        Self::with_initialize_hold(session_id, cwd, generation, profile, true)
+    }
+
+    /// Complete both real attach handshakes without an outstanding native prompt.
+    pub fn ready(
+        session_id: &str,
+        cwd: &std::path::Path,
+        generation: u64,
+        profile: Option<&str>,
+    ) -> Self {
+        Self::with_initialize_hold(session_id, cwd, generation, profile, false)
+    }
+
+    fn with_initialize_hold(
+        session_id: &str,
+        cwd: &std::path::Path,
+        generation: u64,
+        profile: Option<&str>,
+        hold_first_initialize: bool,
     ) -> Self {
         use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
         use std::os::unix::process::CommandExt as _;
@@ -890,6 +1035,7 @@ impl HeldAttachRunner {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (disconnected_tx, disconnected) = tokio::sync::oneshot::channel();
         let (completion, completion_rx) = tokio::sync::oneshot::channel();
+        let (resumed_tx, resumed) = mpsc::channel(2);
         let trailer = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let peer_trailer = trailer.clone();
         let id = session_id.to_owned();
@@ -918,7 +1064,7 @@ impl HeldAttachRunner {
                                 control_protocol::CONTROL_PROTOCOL_VERSION
                             );
                         }
-                        ControlBody::Initialize { .. } if attempt == 0 => {
+                        ControlBody::Initialize { .. } if attempt == 0 && hold_first_initialize => {
                             entered_tx.take().unwrap().send(()).unwrap();
                             // A failed observation may close only this connection.
                             assert_eq!(
@@ -953,6 +1099,10 @@ impl HeldAttachRunner {
                             )
                             .await
                             .unwrap();
+                            resumed_tx.send(native_id.clone()).await.unwrap();
+                            if !hold_first_initialize {
+                                continue;
+                            }
                             completion_rx.take().unwrap().await.unwrap();
                             control_protocol::write_frame(
                                 &mut stream,
@@ -1015,6 +1165,7 @@ impl HeldAttachRunner {
             entered: Some(entered),
             disconnected: Some(disconnected),
             completion: Some(completion),
+            resumed,
             trailer,
             peer,
             child,
@@ -1024,21 +1175,26 @@ impl HeldAttachRunner {
 
     /// Sends one more chunk after the completion, so a test can wait on the frames
     /// being processed in order before asserting that the completion did nothing.
-    pub(crate) fn with_trailing_chunk(self) -> Self {
+    pub fn with_trailing_chunk(self) -> Self {
         self.trailer
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
-    pub(crate) async fn entered(&mut self) {
+    pub async fn entered(&mut self) {
         self.entered.take().unwrap().await.unwrap();
     }
 
-    pub(crate) async fn disconnected(&mut self) {
+    pub async fn disconnected(&mut self) {
         self.disconnected.take().unwrap().await.unwrap();
     }
 
-    pub(crate) fn complete_turn(&mut self) {
+    /// Observe an actual ResumeSession request after its SessionReady was written.
+    pub async fn resumed_session(&mut self) -> String {
+        self.resumed.recv().await.unwrap()
+    }
+
+    pub fn complete_turn(&mut self) {
         self.completion.take().unwrap().send(()).unwrap();
     }
 }
@@ -1048,87 +1204,5 @@ impl Drop for HeldAttachRunner {
         self.peer.abort();
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::daemon::AcpWorkerState;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_request_observes_a_gated_respawn_install_as_running() {
-        let supervisor = Arc::new(Supervisor::new(VecSink::new()));
-        let id = "gated-respawn-install".to_owned();
-        supervisor.test_install_stdio(&id).await;
-        let respawning_lease = {
-            let mut workers = supervisor.workers.lock().await;
-            let handle = workers.get_mut(&id).expect("test worker");
-            let (lease, _) = lock_recover(&supervisor.lifecycle)
-                .begin_respawn(&handle.lease)
-                .expect("running worker can begin a respawn");
-            handle.lease = lease.clone();
-            lease
-        };
-        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Resuming);
-
-        let workers_gate = supervisor.workers.lock().await;
-        let (install_started_tx, install_started_rx) = oneshot::channel();
-        let installing = {
-            let supervisor = Arc::clone(&supervisor);
-            let id = id.clone();
-            tokio::spawn(async move {
-                let (client, _events) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{id}")));
-                install_started_tx.send(()).expect("test is waiting");
-                let mut workers = supervisor.workers.lock().await;
-                lock_recover(&supervisor.lifecycle)
-                    .install(&respawning_lease, None)
-                    .expect("the gated respawn installs before stop admission");
-                let handle = workers.get_mut(&id).expect("test worker");
-                handle.client = Arc::new(client);
-                handle.lease = respawning_lease;
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), install_started_rx)
-            .await
-            .expect("respawn reaches its gated install")
-            .expect("install task remains alive");
-
-        let stopping = {
-            let supervisor = Arc::clone(&supervisor);
-            let id = id.clone();
-            tokio::spawn(async move {
-                supervisor
-                    .begin_stop_request(&id, "user_stopped", None, false)
-                    .await
-            })
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !lock_recover(&supervisor.spawn_requests)
-            .stop_fences
-            .contains_key(&id)
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "stop request did not register its fence"
-            );
-            tokio::task::yield_now().await;
-        }
-        drop(workers_gate);
-
-        tokio::time::timeout(std::time::Duration::from_secs(3), installing)
-            .await
-            .expect("respawn install completes")
-            .expect("install task does not panic");
-        let stop_request = tokio::time::timeout(std::time::Duration::from_secs(3), stopping)
-            .await
-            .expect("stop request observes the installed worker")
-            .expect("stop request task does not panic");
-        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Running);
-        assert!(!stop_request.cancelled_launch());
-        drop(stop_request);
-        supervisor.test_remove_worker(&id).await;
     }
 }
