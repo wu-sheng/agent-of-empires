@@ -163,21 +163,6 @@ describe("in-flight prompt settlement", () => {
     expect(drained.optimisticRows.map((r) => r.id)).toEqual(["p1", "other"]);
   });
 
-  it("a history reset keeps only unconfirmed queue rows", () => {
-    const before = run(
-      empty(),
-      { kind: "user_prompt", id: "p1", text: "hi" },
-      { kind: "enqueue_prompt", id: "q-1", text: "pending" },
-      { kind: "enqueue_prompt", id: "q-2", text: "confirmed" },
-      { kind: "confirm_queued_prompt", id: "q-2" },
-    );
-    const reset = reducer(before, { kind: "reset" });
-    expect(reset.optimisticRows).toEqual([]);
-    expect(reset.inflightPromptIds).toEqual([]);
-    expect(reset.turnActive).toBe(false);
-    expect(reset.queuedPrompts.map((q) => q.id)).toEqual(["q-1"]);
-  });
-
   const echo = (prompt_id: string, merged_prompt_ids?: string[]): AcpFrame => ({
     session_id: "s-1",
     seq: 9,

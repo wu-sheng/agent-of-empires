@@ -200,11 +200,6 @@ function retireQueuedOptimistics(state: AcpState, serverIds: ReadonlySet<string>
   return queued.reduce(rollbackOptimisticPrompt, state);
 }
 
-// A history reset drops everything except unconfirmed queue rows, which are the only copy of those prompts.
-function resetKeepingPendingQueue(state: AcpState): AcpState {
-  return { ...emptyAcpState(), queuedPrompts: state.queuedPrompts.filter((q) => q.pending) };
-}
-
 // Keeps local attachment bytes for rows queued here, builds metadata-only views for the rest,
 // and keeps optimistic rows whose enqueue POST has not landed yet.
 function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): AcpState {
@@ -334,8 +329,6 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows: appendElicitationAnswerRow(state.optimisticRows, action.nonce, answers),
       };
     }
-    case "reset":
-      return resetKeepingPendingQueue(state);
     case "hydrate":
       return action.state;
     case "user_prompt": {
