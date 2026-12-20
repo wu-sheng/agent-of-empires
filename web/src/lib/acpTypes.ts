@@ -1290,9 +1290,12 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   return next;
 }
 
-/** A pending queue row the daemon reports as sent was delivered even if its enqueue ack was lost. */
+/**
+ * A pending queue row the daemon reports as sent was delivered even if its enqueue ack was lost.
+ * A row holding an unsaved edit stays: the daemon sent its earlier text, and the edit exists only here.
+ */
 export function dropSentQueued(queued: QueuedPrompt[], sent: ReadonlySet<string>): QueuedPrompt[] {
-  const kept = queued.filter((q) => !(q.pending && sent.has(q.id)));
+  const kept = queued.filter((q) => !(q.pending && !q.pendingEdit && sent.has(q.id)));
   return kept.length === queued.length ? queued : kept;
 }
 

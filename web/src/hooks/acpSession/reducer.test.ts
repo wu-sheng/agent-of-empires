@@ -256,6 +256,16 @@ describe("in-flight prompt settlement", () => {
     const after = run(before, action, { kind: "confirm_queued_prompt", id: "q-1" });
     expect(after.queuedPrompts).toMatchObject([{ id: "q-2", pending: true, attachments: [image] }]);
   });
+
+  it("a sent pending row keeps an edit the daemon never saved", () => {
+    const before = run(
+      empty(),
+      { kind: "enqueue_prompt", id: "q-1", text: "same" },
+      { kind: "edit_queued_prompt", id: "q-1", text: "edited" },
+    );
+    const after = reducer(before, { kind: "frame", frame: echo("q-1") });
+    expect(after.queuedPrompts).toMatchObject([{ id: "q-1", text: "edited", pendingEdit: true }]);
+  });
 });
 
 describe("a labelled prompt whose row is gone", () => {
