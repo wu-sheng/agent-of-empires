@@ -1002,6 +1002,8 @@ export interface QueuedPrompt {
   clearPending?: boolean;
   /** An explicit edit to a pending row whose PATCH has not been confirmed. */
   pendingEdit?: true;
+  /** The transcript already showed this id when it was queued, as after a send published before its worker was lost. */
+  sentBefore?: true;
   /** Display only: this browser sends the row after an earlier message is answered. Never stored. */
   waiting?: boolean;
 }
@@ -1292,10 +1294,11 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
 
 /**
  * A pending queue row the daemon reports as sent was delivered even if its enqueue ack was lost.
- * A row holding an unsaved edit stays: the daemon sent its earlier text, and the edit exists only here.
+ * A row holding an unsaved edit stays, since the daemon sent its earlier text. So does a row sent
+ * before it was queued, since that report may be the earlier, failed send.
  */
 export function dropSentQueued(queued: QueuedPrompt[], sent: ReadonlySet<string>): QueuedPrompt[] {
-  const kept = queued.filter((q) => !(q.pending && !q.pendingEdit && sent.has(q.id)));
+  const kept = queued.filter((q) => !(q.pending && !q.pendingEdit && !q.sentBefore && sent.has(q.id)));
   return kept.length === queued.length ? queued : kept;
 }
 

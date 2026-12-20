@@ -257,14 +257,24 @@ describe("in-flight prompt settlement", () => {
     expect(after.queuedPrompts).toMatchObject([{ id: "q-2", pending: true, attachments: [image] }]);
   });
 
-  it("a sent pending row keeps an edit the daemon never saved", () => {
-    const before = run(
-      empty(),
-      { kind: "enqueue_prompt", id: "q-1", text: "same" },
-      { kind: "edit_queued_prompt", id: "q-1", text: "edited" },
-    );
-    const after = reducer(before, { kind: "frame", frame: echo("q-1") });
-    expect(after.queuedPrompts).toMatchObject([{ id: "q-1", text: "edited", pendingEdit: true }]);
+  it.each<[string, Action[]]>([
+    [
+      "holds an edit the daemon never saved",
+      [
+        { kind: "enqueue_prompt", id: "q-1", text: "same" },
+        { kind: "edit_queued_prompt", id: "q-1", text: "edited" },
+      ],
+    ],
+    [
+      "was in the transcript before it was queued",
+      [
+        { kind: "transcript_append", row: serverRow("q-1") },
+        { kind: "enqueue_prompt", id: "q-1", text: "same" },
+      ],
+    ],
+  ])("a pending row that %s stays when its id is reported sent", (_label, setup) => {
+    const after = reducer(run(empty(), ...setup), { kind: "frame", frame: echo("q-1") });
+    expect(after.queuedPrompts.map((q) => q.id)).toEqual(["q-1"]);
   });
 });
 

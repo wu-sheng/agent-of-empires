@@ -226,6 +226,10 @@ function settleServerPrompts(state: AcpState, rows: readonly ActivityRow[]): Acp
   );
 }
 
+function transcriptHasPrompt(state: AcpState, id: string): boolean {
+  return state.activity.some((r) => r.kind === "user_prompt" && (r.id === id || r.mergedPromptIds?.includes(id)));
+}
+
 function withServerRows(state: AcpState, activity: ActivityRow[]): AcpState {
   return settleServerPrompts(pruneOptimisticRows({ ...state, activity }), activity);
 }
@@ -496,12 +500,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         );
       // Gone from the view's cache meanwhile. A landed server row needs no unconfirmed row; a refused one keeps its Not
       // sent row, which labels the server row.
-      else if (
-        action.kind === "mark_prompt_not_sent" ||
-        !state.activity.some(
-          (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
-        )
-      )
+      else if (action.kind === "mark_prompt_not_sent" || !transcriptHasPrompt(state, action.id))
         optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
       else if (action.message) interactionError = { message: action.message, target: undefined };
       return settleInflightPrompt({ ...state, optimisticRows, interactionError }, action.id);
@@ -541,6 +540,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         text: action.text,
         queuedAt: new Date().toISOString(),
         pending: true,
+        ...(transcriptHasPrompt(state, action.id) ? { sentBefore: true } : {}),
         ...(action.attachments && action.attachments.length > 0 ? { attachments: action.attachments } : {}),
       };
       return { ...state, queuedPrompts: state.queuedPrompts.concat(entry) };
