@@ -157,11 +157,7 @@ function pruneOptimisticRows(state: AcpState): AcpState {
 // A server prompt row proves the daemon has the prompt, so its own and merged ids stop being pending
 // even when the live event that would have settled them was missed.
 function settleServerPrompts(state: AcpState, rows: readonly ActivityRow[]): AcpState {
-  if (
-    !state.optimisticRows.length &&
-    !state.inflightPromptIds.length &&
-    !state.queuedPrompts.some((q) => q.pending)
-  )
+  if (!state.optimisticRows.length && !state.inflightPromptIds.length && !state.queuedPrompts.some((q) => q.pending))
     return state;
   const serverIds = new Set(
     rows.flatMap((r) => (r.kind === "user_prompt" ? [r.id, ...(r.mergedPromptIds ?? [])] : [])),
