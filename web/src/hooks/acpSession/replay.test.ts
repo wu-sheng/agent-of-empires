@@ -140,6 +140,22 @@ describe("rows recovery for a cached cursor without history", () => {
     });
   });
 
+  it("retains the cached window if the replacement for a large gap fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.includes("before=")
+          ? new Response("", { status: 503 })
+          : new Response(JSON.stringify({ frames: [], rows: [], lost: false, highest_seq: 100_000 })),
+      ),
+    );
+    const dispatch = vi.fn();
+    const cursor = { current: 900 };
+    await fetchReplay("sid", cursor, 40, dispatch, vi.fn(), new AbortController().signal);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(cursor.current).toBe(900);
+  });
+
   it("only folds forward when history is already loaded", async () => {
     const requests = mockReplay({});
     await reopen(undefined, 900, 40);

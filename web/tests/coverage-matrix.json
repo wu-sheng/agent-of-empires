@@ -3784,7 +3784,7 @@
     },
     {
       "id": "acp.history-window",
-      "notes": "A long turn opens with a bounded tail and keeps earlier rows available on demand. Optional backfill can time out without discarding that tail. Warm-cache tests load earlier pages after reopening a full window mid-turn, hold catch-up after cached messages are readable, verify the same rendered window survives completion, and exercise reconnect without new events. Canonical overlap updates do not discard the loaded prefix or reset the oldest cursor.",
+      "notes": "A long turn opens with a bounded tail and keeps earlier rows available on demand. Optional backfill can time out without discarding that tail. A cache far behind the server resumes at the newest window with or without cached rows. Failed replacement keeps existing history. Warm-cache tests load earlier pages after reopening a full window mid-turn, hold catch-up after cached messages are readable, verify the same rendered window survives completion, and exercise reconnect without new events. Canonical overlap updates do not discard the loaded prefix or reset the oldest cursor.",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
