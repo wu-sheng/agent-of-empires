@@ -87,7 +87,9 @@ export function useAcpConnection(
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [reconnecting, setReconnecting] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
-  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  // A cached transcript resumes forward, skipping the tail response that normally enables paging.
+  const [olderAvailable, setHasMoreOlder] = useState<boolean | null>(null);
+  const hasMoreOlder = olderAvailable ?? state.oldestSeq > 1;
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasEverOpened, setHasEverOpened] = useState(false);
   // A replay delivered events while the socket was not open, so history is live over HTTP only.
@@ -211,7 +213,7 @@ export function useAcpConnection(
     setStatus(sessionId ? "connecting" : "closed");
     setReconnecting(false);
     setRetryCount(0);
-    setHasMoreOlder(false);
+    setHasMoreOlder(null);
     setLoadingOlder(false);
     setHasEverOpened(false);
     setReplayedWhileDown(false);

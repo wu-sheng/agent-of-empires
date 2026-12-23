@@ -681,6 +681,26 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
   };
   const ids = (seqs: number[]) => seqs.map((s) => `user-seq-${s}`);
 
+  it("keeps older pages accessible when reopening a cached window inside a long turn", async () => {
+    const activity = Array.from({ length: 150 }, (_, i) => ({
+      id: `tool-${i}`,
+      kind: "tool_start" as const,
+      at: "t",
+      text: "tool",
+    }));
+    cacheSet("sess-rf", { ...emptyAcpState(), lastSeq: 155, oldestSeq: 6, activity });
+    installAcpFakes(({ url }) => {
+      if (url.includes("since=")) return json({ frames: [], rows: [], lost: false, highest_seq: 155 });
+      if (url.includes("before=6&")) return page([2, 3, 4, 5], 2, false);
+    });
+    const { result } = render("sess-rf");
+    await flushAsync();
+    expect(result.current.hasMoreOlder).toBe(true);
+    await act(() => result.current.loadOlder());
+    expect(result.current.state.activity.slice(0, 4).map((r) => r.id)).toEqual(ids([2, 3, 4, 5]));
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
   it("renders the tail, backfills the handshake, then prepends older history", async () => {
     installAcpFakes(replay);
     const { result } = render("sess-rf");

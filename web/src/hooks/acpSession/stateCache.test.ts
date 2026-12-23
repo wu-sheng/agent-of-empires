@@ -108,6 +108,7 @@ describe("loadPersistedState mid-turn cache (#4530)", () => {
 
   it.each([
     ["no prompt, older history pending", [act("t", "tool_start")], 40, false],
+    ["full window in a long turn", Array.from({ length: 150 }, (_, i) => act(String(i), "agent_message")), 40, true],
     ["prompt loaded", [act("u", "user_prompt"), act("t", "tool_start")], 40, true],
     ["no prompt, whole history loaded", [act("t", "tool_start")], 1, true],
   ])("%s", (_name, activity, oldestSeq, kept) => {

@@ -1,7 +1,7 @@
 // Per-session ACP state: an in-memory LRU backed by versioned localStorage entries.
 
 import { useCallback, useSyncExternalStore } from "react";
-import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
+import { DEFAULT_HISTORY_WINDOW, lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
   BACKGROUND_TASK_STATUSES,
   emptyAcpState,
@@ -234,10 +234,14 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   if (!safeSetItem(key, body) && evictOldestPersistedAcpState(key)) safeSetItem(key, body);
 }
 
-// Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
-// reloads the transcript from the tail; folded control state keeps its own cursor and is untouched.
+// Refill a short fragment of a turn, but keep a full window readable during reconnect.
 function reopenState(state: AcpState): AcpState {
-  if (state.oldestSeq > 1 && lastUserBoundaryIndex(state.activity) < 0) return { ...state, activity: [], oldestSeq: 0 };
+  if (
+    state.oldestSeq > 1 &&
+    state.activity.length < DEFAULT_HISTORY_WINDOW &&
+    lastUserBoundaryIndex(state.activity) < 0
+  )
+    return { ...state, activity: [], oldestSeq: 0 };
   return state;
 }
 

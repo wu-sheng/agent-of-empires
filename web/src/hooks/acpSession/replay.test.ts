@@ -149,6 +149,49 @@ describe("rows recovery for a cached cursor without history", () => {
 });
 
 describe("fetchTail", () => {
+  it("opens a full window without downloading older tool results from the same turn", async () => {
+    const rows = Array.from({ length: 150 }, (_, i) => row("tool-" + i, "tool_start"));
+    const requests = mockReplay({
+      [TAIL]: { rows, next_cursor: 800, has_more: true, highest_seq: 999 },
+      "800": { rows: [row("older", "tool_start")], next_cursor: 600, has_more: true },
+    });
+    const { frames, setHasMore, cursor } = await coldOpen();
+    expect(frames[0]?.rows).toHaveLength(rows.length);
+    expect(frames[0]?.oldestSeq).toBe(800);
+    expect(cursor.current).toBe(999);
+    expect(setHasMore).toHaveBeenCalledWith(true);
+    expect(
+      requests.filter((u) => u.includes("before=")).map((u) => new URLSearchParams(u.split("?")[1]).get("limit")),
+    ).toEqual(["200", "200"]);
+  });
+
+  it("commits the newest rows if optional older history times out before the dial", async () => {
+    const timeout = new AbortController();
+    const outer = new AbortController();
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+    try {
+      mockReplay({ [TAIL]: { rows: [row("latest", "agent_message")], next_cursor: 80, has_more: true } });
+      const request = vi.mocked(fetch);
+      const respond = request.getMockImplementation()!;
+      let cancelled = false;
+      request.mockImplementation(async (url, init) => {
+        if (!String(url).includes("before=80&")) return respond(url, init);
+        timeout.abort();
+        cancelled = init?.signal?.aborted === true;
+        init?.signal?.throwIfAborted();
+        throw new Error("missing deadline");
+      });
+      const { frames, setHasMore } = await coldOpen(outer.signal);
+      expect(deadline).toHaveBeenCalled();
+      expect(cancelled).toBe(true);
+      expect(outer.signal.aborted).toBe(false);
+      expect(frames[0]?.rows?.map((r) => r.id)).toEqual(["latest"]);
+      expect(setHasMore).toHaveBeenCalledWith(true);
+    } finally {
+      deadline.mockRestore();
+    }
+  });
+
   it("keeps paging older until the page holds a user prompt, then dispatches once", async () => {
     mockReplay({
       [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },

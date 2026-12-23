@@ -1,13 +1,15 @@
 // REST replay of ACP history: recent-first cold open, forward top-up, and older pages.
 
-import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
+import { DEFAULT_HISTORY_WINDOW, lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import { mergePrependedActivity, type AcpFrame, type TranscriptRow } from "../../lib/acpTypes";
 import { toActivityRows, type Action } from "./reducer";
 
 // Re-request this many seqs behind lastSeq; the reducer's seq dedupe makes the overlap idempotent.
 const REPLAY_OVERLAP = 50;
 const REPLAY_PAGE_SIZE = 1000;
-// Bounds the cold-open fetch to fit the dial timeout; past it the window opens at its default size.
+// Large tool outputs appear in both responses. Keep the first paint and socket dial small.
+const OPEN_PAGE_SIZE = 200;
+const BACKFILL_BUDGET_MS = 1500;
 const MAX_COLD_OPEN_PAGES = 5;
 // Above every real seq, so `before=` returns the newest page.
 const TAIL_BEFORE = Number.MAX_SAFE_INTEGER;
@@ -113,7 +115,7 @@ async function fetchTail(
   onCommitted?: (rowsHead: number) => void,
 ): Promise<boolean> {
   const applyFrames = catchUp === null;
-  const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
+  const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${OPEN_PAGE_SIZE}`, signal);
   if (!tailRes.ok) return false;
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
@@ -124,15 +126,20 @@ async function fetchTail(
   let hasMore = tail.has_more ?? false;
   // The handshake lives at the start of the log, which row pages do not carry.
   const needsHandshake = applyFrames && hasMore && cursor > 1;
-  // Page back until the last user prompt is loaded, so the first window can open on the whole last turn.
+  // A long turn can span megabytes. Older messages remain reachable via Load earlier.
+  const backfill = AbortSignal.any([signal, AbortSignal.timeout(BACKFILL_BUDGET_MS)]);
   for (
     let pages = 0;
-    pages < MAX_COLD_OPEN_PAGES && hasMore && cursor > 1 && lastUserBoundaryIndex(rows) < 0;
+    pages < MAX_COLD_OPEN_PAGES &&
+    hasMore &&
+    cursor > 1 &&
+    rows.length < DEFAULT_HISTORY_WINDOW &&
+    lastUserBoundaryIndex(rows) < 0;
     pages += 1
   ) {
     let page: ReplayPageResponse;
     try {
-      const res = await getReplay(sid, `before=${cursor}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
+      const res = await getReplay(sid, `before=${cursor}&limit=${OPEN_PAGE_SIZE}&view=rows`, backfill);
       if (!res.ok) break;
       page = (await res.json()) as ReplayPageResponse;
     } catch {
