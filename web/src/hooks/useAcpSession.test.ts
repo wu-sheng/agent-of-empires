@@ -496,6 +496,67 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
   };
   const ids = (seqs: number[]) => seqs.map((s) => `user-seq-${s}`);
 
+  it.each([0, 40])("skips a huge cached backlog before dialing (oldest seq %i)", async (oldestSeq) => {
+    const sid = "sess-rf";
+    const state = {
+      ...emptyAcpState(),
+      lastSeq: 900,
+      oldestSeq,
+      serverTurnActive: true,
+      turnActive: true,
+      activity: oldestSeq ? [{ id: "old", kind: "user_prompt", at: "t", text: "old" }] : [],
+    };
+    localStorage.setItem(STORAGE_KEY_PREFIX + sid, JSON.stringify({ savedAt: Date.now(), state }));
+    const head = 1_360_000;
+    const model = { id: "model", name: "Model", category: "model", current_value: "opus", options: [] };
+    const reads: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const since = params.get("since");
+      const rows = params.get("view") === "rows";
+      if (since === "0") return json({ frames: [caps], lost: false, highest_seq: head });
+      if (since !== null) reads.push(since);
+      return json({
+        frames: rows ? [] : [{ session_id: sid, seq: head, event: { ConfigOptionsUpdated: { options: [model] } } }],
+        rows: rows ? [{ id: since ? "outdated" : "latest", kind: "user_prompt", at: "t", text: "prompt" }] : null,
+        lost: false,
+        highest_seq: head,
+        next_cursor: since ? Number(since) + 200 : head - 199,
+        has_more: true,
+      });
+    });
+    const { result } = render(sid);
+    await flushAsync();
+    expect(reads).toEqual(oldestSeq ? ["850", "850"] : []);
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["latest"]);
+    expect(result.current.state.turnActive).toBe(false);
+    expect(result.current.state.configOptions[0]?.current_value).toBe("opus");
+    expect(result.current.state.promptCapabilities?.image).toBe(true);
+    expect(result.current.hasMoreOlder).toBe(true);
+    expect(new URL(lastSocket().url).searchParams.get("since")).toBe(String(head));
+  });
+
+  it("keeps older pages accessible when reopening a cached window inside a long turn", async () => {
+    const activity = Array.from({ length: 150 }, (_, i) => ({
+      id: `tool-${i}`,
+      kind: "tool_start" as const,
+      at: "t",
+      text: "tool",
+    }));
+    cacheSet("sess-rf", { ...emptyAcpState(), lastSeq: 155, oldestSeq: 6, activity });
+    installAcpFakes(({ url }) => {
+      if (url.includes("since=")) return json({ frames: [], rows: [], lost: false, highest_seq: 155 });
+      if (url.includes("before=6&")) return page([2, 3, 4, 5], 2, false);
+    });
+    const { result } = render("sess-rf");
+    await flushAsync();
+    expect(result.current.hasMoreOlder).toBe(true);
+    await act(() => result.current.loadOlder());
+    expect(result.current.state.activity.slice(0, 4).map((r) => r.id)).toEqual(ids([2, 3, 4, 5]));
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
   it("renders the tail, backfills the handshake, then prepends older history", async () => {
     installAcpFakes(replay);
     const { result } = render("sess-rf");

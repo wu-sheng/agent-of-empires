@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 
 import { type RespawnState, useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState, AuthStatus } from "../../lib/acpTypes";
+import { currentSwitchAgent, isSwitchTarget } from "../../lib/acpCapableTools";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
 import {
@@ -210,9 +211,9 @@ function useSwitchTargets(current: string | null, limited: boolean): { targets: 
       setListFailed(agents === null);
       setTargets(
         (agents ?? [])
-          .filter((a) => a.acp_capable && a.installed && a.acp_installed && a.acp_allowed !== false)
+          .filter(isSwitchTarget)
           .map((a) => a.name)
-          .filter((name) => name !== current),
+          .filter((name) => name !== currentSwitchAgent(current)),
       );
     });
     return () => {

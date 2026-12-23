@@ -1,3 +1,13 @@
+import type { AgentInfo } from "./types";
+
+export function isSwitchTarget(agent: AgentInfo): boolean {
+  return agent.acp_capable && agent.installed && agent.acp_installed && agent.acp_allowed !== false;
+}
+
+export function currentSwitchAgent(name: string | null): string | null {
+  return name === "claude-code" ? "claude" : name;
+}
+
 /** The server's `acp_capable` flag; false until agents load. */
 export function isAcpCapable(flag: boolean | undefined): boolean {
   return flag === true;

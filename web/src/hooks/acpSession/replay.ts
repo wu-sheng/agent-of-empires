@@ -1,13 +1,17 @@
 // REST replay of ACP history: recent-first cold open, forward top-up, and older pages.
 
-import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
+import { DEFAULT_HISTORY_WINDOW, lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import { mergePrependedActivity, type AcpFrame, type TranscriptRow } from "../../lib/acpTypes";
 import { toActivityRows, type Action } from "./reducer";
 
 // Re-request this many seqs behind lastSeq; the reducer's seq dedupe makes the overlap idempotent.
 const REPLAY_OVERLAP = 50;
 const REPLAY_PAGE_SIZE = 1000;
-// Bounds the cold-open fetch to fit the dial timeout; past it the window opens at its default size.
+// Beyond a few pages, a cached cursor can leave both REST and the socket replaying old turns.
+const MAX_FORWARD_GAP = 3 * REPLAY_PAGE_SIZE;
+// Large tool outputs appear in both responses. Keep the first paint and socket dial small.
+const OPEN_PAGE_SIZE = 200;
+const BACKFILL_BUDGET_MS = 1500;
 const MAX_COLD_OPEN_PAGES = 5;
 // Above every real seq, so `before=` returns the newest page.
 const TAIL_BEFORE = Number.MAX_SAFE_INTEGER;
@@ -28,6 +32,7 @@ type Dispatch = (action: Action) => void;
 
 /** The server reported the cursor outside its retained history. */
 class CursorLost extends Error {}
+class CatchUpTooLarge extends Error {}
 
 const getReplay = (sid: string, params: string, signal?: AbortSignal): Promise<Response> =>
   fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}`, { credentials: "same-origin", signal });
@@ -44,6 +49,7 @@ const readRows = async (res: Response): Promise<TranscriptRow[]> =>
  * (`oldestSeq` 0) recovers its transcript from the tail, then folds frames forward from its own cursor; the
  * tail is published only once that catch-up succeeds, so a failed one cannot leave a tail the socket snapshot
  * would append older rows after.
+ * A large gap replaces the cached window only after the new tail is ready.
  * A cursor the server no longer retains resets the state and reloads the tail once.
  * Other errors are swallowed; a later lagged notice retries.
  * Aborting `signal` cancels the requests and stops every later state write, so a stale snapshot cannot land
@@ -71,7 +77,10 @@ export async function fetchReplay(
       await fetchTail(sid, lastSeq, catchUp, dispatch, setHasMoreOlder, signal);
     } else await fetchForward(sid, lastSeq.current, dispatch, signal);
   } catch (error) {
-    if (error instanceof CursorLost && !signal.aborted) {
+    if (signal.aborted) return;
+    if (error instanceof CatchUpTooLarge) {
+      await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal).catch(() => false);
+    } else if (error instanceof CursorLost) {
       await recoverFromLostCursor(sid, lastSeq, dispatch, setHasMoreOlder, signal);
     }
     // Otherwise best effort.
@@ -133,27 +142,32 @@ async function fetchTail(
   onCommitted?: (rowsHead: number, oldestSeq: number) => void,
   dropHeldRows = false,
 ): Promise<boolean> {
-  const applyFrames = catchUp === null;
-  const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
+  const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${OPEN_PAGE_SIZE}`, signal);
   if (!tailRes.ok) return false;
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
   if (!tailRowsRes.ok) return false;
   const tailRows = (await tailRowsRes.json()) as ReplayPageResponse;
   let rows = toActivityRows(tailRows.rows ?? [], sid);
+  const applyFrames = catchUp === null || tail.highest_seq - lastSeq.current > MAX_FORWARD_GAP;
   // The frames page can trim at a different prompt, so it only decides the handshake.
   const needsHandshake = applyFrames && (tail.has_more ?? false) && (tail.next_cursor ?? 0) > 1;
   let cursor = tailRows.next_cursor ?? 0;
   let hasMore = tailRows.has_more ?? false;
-  // Page back until the last user prompt is loaded, so the first window can open on the whole last turn.
+  // A long turn can span megabytes. Older messages remain reachable via Load earlier.
+  const backfill = AbortSignal.any([signal, AbortSignal.timeout(BACKFILL_BUDGET_MS)]);
   for (
     let pages = 0;
-    pages < MAX_COLD_OPEN_PAGES && hasMore && cursor > 1 && lastUserBoundaryIndex(rows) < 0;
+    pages < MAX_COLD_OPEN_PAGES &&
+    hasMore &&
+    cursor > 1 &&
+    rows.length < DEFAULT_HISTORY_WINDOW &&
+    lastUserBoundaryIndex(rows) < 0;
     pages += 1
   ) {
     let page: ReplayPageResponse;
     try {
-      const res = await getReplay(sid, `before=${cursor}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
+      const res = await getReplay(sid, `before=${cursor}&limit=${OPEN_PAGE_SIZE}&view=rows`, backfill);
       if (!res.ok) break;
       page = (await res.json()) as ReplayPageResponse;
     } catch {
@@ -167,14 +181,16 @@ async function fetchTail(
   }
   signal.throwIfAborted();
   const caughtUp: Action[] = [];
-  const reached = catchUp ? await catchUp(tail.highest_seq, (a) => caughtUp.push(a)) : null;
-  if (catchUp && reached === null) {
+  const reached = !applyFrames && catchUp ? await catchUp(tail.highest_seq, (a) => caughtUp.push(a)) : null;
+  if (!applyFrames && reached === null) {
     signal.throwIfAborted();
     caughtUp.filter((a) => a.kind === "lagged").forEach(dispatch);
     return false;
   }
   signal.throwIfAborted();
+  // Keep the visible cache until replacement succeeds. Reset preserves pending local prompts.
   if (dropHeldRows) dispatch({ kind: "drop_rows" });
+  else if (applyFrames && lastSeq.current > 0) dispatch({ kind: "reset" });
   dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, oldestSeq: cursor });
   caughtUp.forEach(dispatch);
   // The dial reads this ref before React commits the dispatches above, so hand the cursor over explicitly.
@@ -215,7 +231,9 @@ async function fetchForward(
   let overlapped = overlap > 0;
   let target: number | null = null;
   for (;;) {
-    const params = `since=${cursor}&limit=${REPLAY_PAGE_SIZE}`;
+    // The first response reports the head. Avoid a large download just to discover a stale cache.
+    const limit = target === null && legs === "both" ? OPEN_PAGE_SIZE : REPLAY_PAGE_SIZE;
+    const params = `since=${cursor}&limit=${limit}`;
     // `rows` mode reads only the rows view, which also carries the cursor fields.
     const rowsOnly = legs === "rows";
     const [res, rowsRes] = await Promise.all([
@@ -228,6 +246,7 @@ async function fetchForward(
     signal.throwIfAborted();
     if (target === null) {
       target = data.highest_seq;
+      if (legs === "both" && target - lastSeq > MAX_FORWARD_GAP) throw new CatchUpTooLarge();
       // The server's log is behind our cursor (e.g. it was reset), so start over.
       if (data.highest_seq < firstSince) dispatch({ kind: "reset" });
     }

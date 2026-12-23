@@ -37,14 +37,15 @@ function mockReplay(pages: Record<string, Page>, since: Record<string, Transcrip
   return requests;
 }
 
-async function coldOpen() {
+async function reopen(signal = new AbortController().signal, lastSeq = 0, oldestSeq = 0) {
   const actions: { kind: string; frames?: unknown[]; rows?: ActivityRow[]; oldestSeq?: number }[] = [];
   const handshakes = () => actions.filter((a) => a.kind === "handshake");
   const setHasMore = vi.fn();
-  const signal = new AbortController().signal;
-  await fetchReplay("sid", { current: 0 }, 0, (a) => actions.push(a as (typeof actions)[number]), setHasMore, signal);
-  return { frames: actions.filter((a) => a.kind === "frames"), setHasMore, handshakes };
+  const cursor = { current: lastSeq };
+  await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a as (typeof actions)[number]), setHasMore, signal);
+  return { frames: actions.filter((a) => a.kind === "frames"), setHasMore, handshakes, cursor };
 }
+const coldOpen = (signal?: AbortSignal) => reopen(signal);
 
 const TAIL = String(Number.MAX_SAFE_INTEGER);
 
@@ -125,6 +126,65 @@ describe("rows recovery for a cached cursor without history", () => {
 });
 
 describe("fetchTail", () => {
+  it("retains the cached window if the replacement for a large gap fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.includes("before=")
+          ? new Response("", { status: 503 })
+          : new Response(JSON.stringify({ frames: [], rows: [], lost: false, highest_seq: 100_000 })),
+      ),
+    );
+    const dispatch = vi.fn();
+    const cursor = { current: 900 };
+    await fetchReplay("sid", cursor, 40, dispatch, vi.fn(), new AbortController().signal);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(cursor.current).toBe(900);
+  });
+
+  it("opens a full window without downloading older tool results from the same turn", async () => {
+    const rows = Array.from({ length: 150 }, (_, i) => row("tool-" + i, "tool_start"));
+    const requests = mockReplay({
+      [TAIL]: { rows, next_cursor: 800, has_more: true, highest_seq: 999 },
+      "800": { rows: [row("older", "tool_start")], next_cursor: 600, has_more: true },
+    });
+    const { frames, setHasMore, cursor } = await coldOpen();
+    expect(frames[0]?.rows).toHaveLength(rows.length);
+    expect(frames[0]?.oldestSeq).toBe(800);
+    expect(cursor.current).toBe(999);
+    expect(setHasMore).toHaveBeenCalledWith(true);
+    expect(
+      requests.filter((u) => u.includes("before=")).map((u) => new URLSearchParams(u.split("?")[1]).get("limit")),
+    ).toEqual(["200", "200"]);
+  });
+
+  it("commits the newest rows if optional older history times out before the dial", async () => {
+    const timeout = new AbortController();
+    const outer = new AbortController();
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+    try {
+      mockReplay({ [TAIL]: { rows: [row("latest", "agent_message")], next_cursor: 80, has_more: true } });
+      const request = vi.mocked(fetch);
+      const respond = request.getMockImplementation()!;
+      let cancelled = false;
+      request.mockImplementation(async (url, init) => {
+        if (!String(url).includes("before=80&")) return respond(url, init);
+        timeout.abort();
+        cancelled = init?.signal?.aborted === true;
+        init?.signal?.throwIfAborted();
+        throw new Error("missing deadline");
+      });
+      const { frames, setHasMore } = await coldOpen(outer.signal);
+      expect(deadline).toHaveBeenCalled();
+      expect(cancelled).toBe(true);
+      expect(outer.signal.aborted).toBe(false);
+      expect(frames[0]?.rows?.map((r) => r.id)).toEqual(["latest"]);
+      expect(setHasMore).toHaveBeenCalledWith(true);
+    } finally {
+      deadline.mockRestore();
+    }
+  });
+
   it("merges a tool start split across the page seam into the tail placeholder", async () => {
     const toolStart = (id: string, name: string, startedAt: string): TranscriptRow => ({
       ...row(id, "tool_start"),
