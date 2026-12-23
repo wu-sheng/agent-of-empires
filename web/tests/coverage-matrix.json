@@ -4556,6 +4556,7 @@
       "components": [
         "web/src/components/acp/SwitchAgentModal.tsx",
         "web/src/components/acp/Composer.tsx",
+        "web/src/lib/acpCapableTools.ts",
         "web/src/lib/api.ts"
       ]
     },

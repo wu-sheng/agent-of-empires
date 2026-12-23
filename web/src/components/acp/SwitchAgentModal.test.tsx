@@ -1,68 +1,55 @@
 // @vitest-environment jsdom
 //
-// Modal-side contract for the agent-switch flow (#1281 / #1282). The
-// same dialog drives two triggers: the rate-limit recovery path
-// ("rate_limit") and an explicit user-initiated switch ("manual"). The
-// component fans out to three API helpers in lib/api; the test mocks
-// them so each assertion pins one slice of behaviour:
-//   - confirm fires switchAcpAgent then fetchContextPrimer, in
-//     that order, then onPrefill with the framed handoff text;
-//   - the recorded reason matches the trigger (rate_limited vs manual);
-//   - cancel / Escape do NOT touch switchAcpAgent;
-//   - the recap and unprocessed_prompt slots show up in the prefill in
-//     the expected positions;
-//   - the manual trigger swaps the copy.
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import type { AgentInfo } from "../../lib/types";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 
 vi.mock("../../lib/api", () => ({
-  // The server's display names, which the modal's copy uses.
-  fetchAgents: vi.fn(() =>
-    Promise.resolve(
-      [
-        ["claude", "Claude Code"],
-        ["codex", "Codex"],
-        ["opencode", "OpenCode"],
-        ["gemini", "Gemini CLI"],
-      ].map(([name, display_name]) => ({ name, display_name })),
-    ),
-  ),
+  fetchAgents: vi.fn(),
   fetchAcpAgents: vi.fn(),
   switchAcpAgent: vi.fn(),
   fetchContextPrimer: vi.fn(),
 }));
 
-import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent } from "../../lib/api";
+import { fetchAcpAgents, fetchAgents, fetchContextPrimer, switchAcpAgent } from "../../lib/api";
 
-const mockFetchAgents = vi.mocked(fetchAcpAgents);
+const mockFetchAgents = vi.mocked(fetchAgents);
+function agent(name: string, overrides: Partial<AgentInfo> = {}): AgentInfo {
+  return {
+    name,
+    kind: "builtin",
+    binary: name,
+    host_only: false,
+    installed: true,
+    install_hint: "",
+    acp_capable: true,
+    acp_installed: true,
+    display_name: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", gemini: "Gemini CLI" }[name] ?? name,
+    ...overrides,
+  };
+}
 const mockSwitch = vi.mocked(switchAcpAgent);
 const mockPrimer = vi.mocked(fetchContextPrimer);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  const deprecated = { state: "deprecated", since: "2026-06-18", note: "deprecated", replacement: null } as const;
   mockFetchAgents.mockResolvedValue([
-    {
-      name: "claude",
-      description: "Claude (Sonnet)",
-      command: "claude-agent-acp",
-    },
+    agent("claude"),
+    agent("codex"),
+    agent("opencode"),
+    agent("gemini", { lifecycle: deprecated }),
+    agent("legacy", { lifecycle: deprecated }),
+  ]);
+  vi.mocked(fetchAcpAgents).mockResolvedValue([
+    { name: "aoe-agent", description: "Bundled agent", command: "aoe-agent" },
+    { name: "claude", description: "Claude (Sonnet)", command: "claude-agent-acp" },
+    { name: "claude-code", description: "Legacy alias for Claude", command: "claude-agent-acp" },
     { name: "codex", description: "OpenAI Codex", command: "codex-acp" },
     { name: "opencode", description: "OpenCode", command: "opencode-acp" },
-    {
-      name: "gemini",
-      description: "Gemini CLI",
-      command: "gemini",
-      lifecycle: { state: "deprecated", since: "2026-06-18", note: "consumer accounts cut off", replacement: null },
-    },
-    {
-      name: "legacy",
-      description: "Legacy backend",
-      command: "legacy-acp",
-      lifecycle: { state: "deprecated", since: "2026-01-01", note: "upstream shut down", replacement: null },
-    },
+    { name: "legacy", description: "Legacy backend", command: "legacy-acp" },
   ]);
   mockSwitch.mockResolvedValue({
     session_id: "s-1",
@@ -123,11 +110,7 @@ describe("SwitchAgentModal (rate_limit)", () => {
     ["rate_limit", "Continue in OpenCode"],
     ["manual", "Switch to OpenCode"],
   ] as const)("%s preselects the first listed other agent", async (trigger, label) => {
-    mockFetchAgents.mockResolvedValue([
-      { name: "claude", description: "Claude", command: "claude-agent-acp" },
-      { name: "opencode", description: "OpenCode", command: "opencode-acp" },
-      { name: "codex", description: "OpenAI Codex", command: "codex-acp" },
-    ]);
+    mockFetchAgents.mockResolvedValue([agent("claude"), agent("opencode"), agent("codex")]);
     const { findByText } = mount({ trigger });
     await findByText(label);
   });
@@ -188,21 +171,21 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("surfaces fetchAcpAgents rejection in the modal error slot", async () => {
-    mockFetchAgents.mockRejectedValue(new Error("agents fetch broke"));
+  it("surfaces an unavailable catalog in the modal error slot", async () => {
+    mockFetchAgents.mockResolvedValue(null);
     const { findByText, onPrefill } = mount();
-    const alert = await findByText(/agents fetch broke/);
-    expect(alert.textContent).toMatch(/agents fetch broke/);
+    const alert = await findByText(/Could not load installed agents/);
+    expect(alert.textContent).toMatch(/Could not load installed agents/);
     expect(mockSwitch).not.toHaveBeenCalled();
     expect(onPrefill).not.toHaveBeenCalled();
   });
 
-  it("shows the disabled current agent and an install hint when nothing else is registered", async () => {
-    mockFetchAgents.mockResolvedValue([{ name: "claude", description: "claude", command: "claude-agent-acp" }]);
+  it("disables confirmation when only the current agent is available", async () => {
+    mockFetchAgents.mockResolvedValue([agent("claude")]);
     const { container, findByText } = mount();
     // Current agent still renders (disabled) even with no switch targets.
     await findByText("current · limit reached");
-    await findByText(/No other structured view agents are registered/i);
+    await findByText(/No other installed agents are available/i);
     const claude = container.querySelector<HTMLInputElement>("input[name=acp-agent-target][value=claude]");
     expect(claude?.disabled).toBe(true);
     // Nothing to switch to, so confirm stays disabled.
@@ -229,6 +212,39 @@ describe("SwitchAgentModal (rate_limit)", () => {
 });
 
 describe("SwitchAgentModal (manual)", () => {
+  it("offers installed custom adapters and sends their real ID, excluding aliases and unavailable backends", async () => {
+    mockFetchAgents.mockResolvedValue([
+      agent("claude"),
+      agent("kiro-opus", { kind: "custom" }),
+      agent("codex", { acp_installed: false }),
+      agent("opencode", { acp_allowed: false }),
+      agent("terminal", { acp_capable: false }),
+      agent("missing", { installed: false }),
+    ]);
+    const { findByText } = mount({ trigger: "manual", currentAgent: "claude-code" });
+    const confirm = await findByText("Switch to Kiro Opus");
+    expect(
+      screen.getAllByRole("radio").map((r) => [(r as HTMLInputElement).value, (r as HTMLInputElement).disabled]),
+    ).toEqual([
+      ["claude", true],
+      ["kiro-opus", false],
+    ]);
+    expect(screen.getByText(/Hand this session off from Claude Code/)).toBeTruthy();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(mockSwitch).toHaveBeenCalledWith("s-1", "kiro-opus", null, "manual"));
+  });
+
+  it("shows the current Kiro profile separately from an installed bundled agent", async () => {
+    mockFetchAgents.mockResolvedValue([
+      agent("kiro-opus", { kind: "custom" }),
+      agent("aoe-agent", { structured_only: true }),
+    ]);
+    const { findByText } = mount({ trigger: "manual", currentAgent: "kiro-opus" });
+    await findByText("Switch to aoe-agent");
+    expect(screen.getByText(/Hand this session off from Kiro Opus/)).toBeTruthy();
+    expect((screen.getByRole("radio", { name: /Kiro Opus/ }) as HTMLInputElement).disabled).toBe(true);
+  });
+
   it("uses 'Switch to' copy, records reason 'manual', and frames the recap as a plain switch", async () => {
     const { findByText, queryByText, onPrefill } = mount({ trigger: "manual" });
     const confirm = await findByText(/Switch to Codex/);

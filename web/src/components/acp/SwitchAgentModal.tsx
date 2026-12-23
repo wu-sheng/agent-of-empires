@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
-import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { fetchAcpAgents, fetchAgents, fetchContextPrimer, switchAcpAgent } from "../../lib/api";
+import { currentSwitchAgent, isSwitchTarget } from "../../lib/acpCapableTools";
+import type { AgentInfo } from "../../lib/types";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 
@@ -8,6 +9,16 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
  *  message with a recap from before the switch and any prompt the old agent never
  *  processed. The rate-limit trigger frames the recap as a handoff. */
 type SwitchTrigger = "rate_limit" | "manual";
+
+type SwitchTarget = Pick<AgentInfo, "name" | "display_name" | "lifecycle"> & { description?: string };
+
+function displayName(agent: AgentInfo): string {
+  if (agent.kind !== "custom" || agent.display_name !== agent.name) return agent.display_name;
+  return agent.name
+    .split("-")
+    .map((word) => (word === "api" ? "API" : word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(" ");
+}
 
 interface Props {
   open: boolean;
@@ -23,15 +34,16 @@ interface Props {
 export function SwitchAgentModal({
   open,
   sessionId,
-  currentAgent,
+  currentAgent: sourceAgent,
   onClose,
   onPrefill,
   trigger = "manual",
   eligible,
 }: Props) {
-  const [agents, setAgents] = useState<AcpAgentInfo[]>([]);
+  const currentAgent = currentSwitchAgent(sourceAgent);
+  const [agents, setAgents] = useState<SwitchTarget[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
-  const agentName = useAgentDisplayNames();
+  const agentName = (name: string) => agents.find((a) => a.name === name)?.display_name ?? name;
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,6 +59,8 @@ export function SwitchAgentModal({
   if (currentKey !== depKey) {
     setDepKey(currentKey);
     if (open) {
+      setSelected(null);
+      setAgents([]);
       setLoading(true);
       setError(null);
     }
@@ -55,11 +69,20 @@ export function SwitchAgentModal({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetchAcpAgents()
-      .then((list) => {
+    Promise.all([fetchAgents(), fetchAcpAgents()])
+      .then(([catalog, registry]) => {
         if (cancelled) return;
-        // The current agent stays listed but disabled; picks come from the others.
-        const offered = eligible ? list.filter((a) => a.name === currentAgent || eligible.includes(a.name)) : list;
+        if (!catalog) throw new Error("Could not load installed agents.");
+        // Only the profile catalog knows which adapters are installed and includes custom agents.
+        const descriptions = new Map(registry.map((a) => [a.name, a.description]));
+        const offered = catalog
+          .filter((a) => a.name === currentAgent || (isSwitchTarget(a) && (!eligible || eligible.includes(a.name))))
+          .map((a) => ({
+            name: a.name,
+            display_name: displayName(a),
+            lifecycle: a.lifecycle,
+            description: a.kind === "custom" ? a.name : descriptions.get(a.name),
+          }));
         setAgents(offered);
         setSelected(offered.find((a) => a.name !== currentAgent)?.name ?? null);
       })
@@ -130,7 +153,7 @@ export function SwitchAgentModal({
     }
   };
 
-  const currentName = agentName(currentAgent);
+  const currentName = currentAgent ? agentName(currentAgent) : "the current agent";
   const title = rateLimited ? "Continue in another Agent" : "Switch agent?";
   const hasAlternatives = agents.some((a) => a.name !== currentAgent);
 
@@ -148,7 +171,7 @@ export function SwitchAgentModal({
           <ConfirmButton
             buttonRef={confirmRef}
             onClick={handleConfirm}
-            disabled={!selected || submitting || !hasAlternatives}
+            disabled={loading || !selected || submitting || !hasAlternatives}
           >
             {submitting
               ? "Switching..."
@@ -165,19 +188,17 @@ export function SwitchAgentModal({
           </>
         ) : (
           <>
-            Hand this session off from {currentAgent ?? "the current agent"} to a different installed ACP backend,
-            keeping the transcript. We will pre-fill the composer with a recap of the recent turns for you to review
-            before sending.
+            Hand this session off from {currentName} to a different installed ACP backend, keeping the transcript. We
+            will pre-fill the composer with a recap of the recent turns for you to review before sending.
           </>
         )}
       </p>
 
       {loading ? (
         <div className="mt-4 text-xs md:text-meta text-text-muted">Loading agents...</div>
-      ) : agents.length === 0 ? (
+      ) : error && agents.length === 0 ? null : agents.length === 0 ? (
         <div className="mt-4 text-xs md:text-meta text-status-error">
-          No structured view agents are registered. Install one (e.g. `npm i -g @agentclientprotocol/codex-acp@latest`)
-          and try again.
+          No installed agents are available for this session.
         </div>
       ) : (
         <>
@@ -204,7 +225,7 @@ export function SwitchAgentModal({
                     />
                     <span className="flex-1">
                       <span className="block text-[15px] md:text-sm">
-                        {agentName(a.name)}
+                        {a.display_name}
                         {isCurrent && (
                           <span className="ml-2 text-xs md:text-meta text-text-muted">
                             {rateLimited ? "current · limit reached" : "(current)"}
@@ -219,7 +240,7 @@ export function SwitchAgentModal({
                           </span>
                         )}
                       </span>
-                      {a.description !== agentName(a.name) && (
+                      {a.description && a.description !== a.display_name && (
                         <span className="block text-meta text-text-secondary">{a.description}</span>
                       )}
                     </span>
@@ -230,8 +251,7 @@ export function SwitchAgentModal({
           </ul>
           {!hasAlternatives && (
             <div className="mt-3 text-xs md:text-meta text-status-error">
-              No other structured view agents are registered. Install one (e.g. `npm i -g
-              @agentclientprotocol/codex-acp@latest`) and try again.
+              No other installed agents are available for this session.
             </div>
           )}
         </>
